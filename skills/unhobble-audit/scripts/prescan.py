@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Zero-dependency deterministic pre-scanner for cross-harness prompt & agent audits.
 
-Supports instruction surfaces across all major agent harnesses:
-- Claude Code (CLAUDE.md, CLAUDE.local.md, .claude/{rules,skills,agents,commands})
-- Codex / OpenAI (AGENTS.md, AGENTS.override.md, .agents/skills, .codex/skills)
-- Antigravity / Gemini CLI (GEMINI.md, .gemini/{rules,skills})
-- Cursor (.cursorrules, .cursor/rules/*.mdc)
-- Windsurf (.windsurfrules, .windsurf/rules/*.md)
-- Cline / Roo (.clinerules, .roorules, .clinerules/*.md)
-- GitHub Copilot (.github/copilot-instructions.md, .github/instructions/*.instructions.md)
-- OpenCode / Pi / Custom harnesses (scenes/*.md, prompts/*, rules/*, skills/*/SKILL.md)
+Supports instruction surfaces across mainstream AI coding agent harnesses:
+- Claude Code (CLAUDE.md, CLAUDE.local.md, .claude/{rules,skills,agents,commands,output-styles})
+- Codex CLI (AGENTS.md, AGENTS.override.md, .agents/skills, .codex/skills)
+- Antigravity / Gemini CLI (GEMINI.md, .gemini/{rules,skills,agents,commands})
+- Cursor (.cursorrules, .cursor/rules/*.{mdc,md}, .cursor/{skills,commands})
+- Windsurf (.windsurfrules, .windsurf/{rules,workflows,skills})
+- Cline / Roo Code / Kilo (.clinerules, .roorules, .roo/rules*, .roomodes, .kilocode/rules)
+- GitHub Copilot (.github/copilot-instructions.md, .github/instructions/*.instructions.md, prompts/agents)
+- OpenCode / Pi (.opencode/**/*.md, .pi/{skills,prompts,agents})
+- Kiro / Amazon Q (.kiro/steering/*.md, .amazonq/rules/*.md)
+- Continue (.continue/rules/*.md)
+- Aider (CONVENTIONS.md, .aider.conf.yml with secret-line redaction)
+- Trae (.trae/rules/*.md)
+- JetBrains Junie (.junie/guidelines.md)
+- Zed (.rules)
+- OpenHands (.openhands/microagents/*.md)
+- Generic / custom harnesses (SKILL.md, scenes/*.md, prompts/*, rules/*, agents/*, commands/*)
 
 Security guarantees:
 - Read-only; never executes repository code or git hooks.
@@ -29,10 +37,15 @@ from typing import Any
 
 SKIP_DIRS = {
     ".git",
+    ".hg",
+    ".svn",
     "node_modules",
     ".venv",
     "venv",
     "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
     "dist",
     "build",
     "target",
@@ -40,56 +53,128 @@ SKIP_DIRS = {
     ".cache",
     ".tox",
     "vendor",
+    "coverage",
 }
 
 SENSITIVE_FILE_RE = re.compile(
     r"(^|/)"
-    r"(\.env(\..+)?|.*\.env|\.mcp\.json|\.credentials\.json.*|"
-    r"settings(\.local)?\.json|.*\.pem|.*\.key|.*\.p12|.*\.pfx|"
-    r"id_rsa.*|id_ed25519.*|id_ecdsa.*|secrets?\.(json|ya?ml|toml))",
+    r"("
+    r"\.env(\..+)?|[^/]+\.env|"
+    r"\.claude\.json(\..+)?|"
+    r"\.mcp(\.[^/]+)?\.json|"
+    r"(\.credentials(\.[^/]+)?|credentials(\.(json|ya?ml|toml|ini|conf|cfg|env|txt|properties|plist|xml|db|sqlite3?|bak))?)|"
+    r"settings(\.[^/]+)?\.json|"
+    r"auth\.json|"
+    r"\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|"
+    r"kubeconfig(\.(json|ya?ml|conf|cfg|txt))?|\.kube/config|"
+    r"\.aws/credentials|\.docker/config\.json|"
+    r"id_(rsa|ed25519|ecdsa|dsa)(\.[^/]+)?|"
+    r"[^/]+\.(pem|key|p8|p12|pfx|jks|keystore)"
+    r")$",
     re.IGNORECASE,
 )
 
+# Extensions or extensionless files where *secret* / *token* basenames are treated as secrets
+# (avoids over-excluding code like token_counting.py or docs like token_budget.md).
+SECRET_TOKEN_EXT_RE = re.compile(
+    r"\.(json|ya?ml|toml|ini|conf|cfg|env|txt|properties|plist|xml|db|sqlite3?)$",
+    re.IGNORECASE,
+)
+NON_SENSITIVE_TOKEN_NAME_RE = re.compile(
+    r"(tokenizer|design[-_.]?tokens|token[-_.]?(count|budget|limit|schema|map|types?))",
+    re.IGNORECASE,
+)
+
+# Order matters: specific harnesses MUST precede generic-skills-prompts.
 HARNESS_SURFACE_MATCHERS: list[tuple[str, re.Pattern[str]]] = [
     (
         "claude-code",
         re.compile(
-            r"(^|/)(CLAUDE(\.local)?\.md)$|(^|/)\.claude/(rules|skills|agents|commands|output-styles)/.*\.(md|txt)$",
+            r"(^|/)CLAUDE(\.local)?\.md$|(^|/)\.claude/(rules|skills|agents|commands|output-styles)/.*\.(md|txt)$",
             re.IGNORECASE,
         ),
     ),
     (
         "codex-agents",
         re.compile(
-            r"(^|/)(AGENTS(\.local|\.override)?\.md)$|(^|/)(\.agents|\.codex)/skills/.*\.(md|txt)$",
+            r"(^|/)AGENTS(\.local|\.override)?\.md$|(^|/)(\.agents|\.codex)/skills/.*\.(md|txt)$",
             re.IGNORECASE,
         ),
     ),
     (
         "antigravity-gemini",
         re.compile(
-            r"(^|/)GEMINI(\.local)?\.md$|(^|/)\.gemini/(rules|skills)/.*\.(md|txt)$",
+            r"(^|/)GEMINI(\.local)?\.md$|(^|/)\.gemini/(rules|skills|agents|commands)/.*\.(md|txt)$",
             re.IGNORECASE,
         ),
     ),
     (
         "cursor",
-        re.compile(r"(^|/)\.cursorrules$|(^|/)\.cursor/rules/.*\.(mdc|md|txt)$", re.IGNORECASE),
+        re.compile(
+            r"(^|/)\.cursorrules$|(^|/)\.cursor/(rules|skills|commands)/.*\.(mdc|md|txt)$",
+            re.IGNORECASE,
+        ),
     ),
     (
         "windsurf",
-        re.compile(r"(^|/)\.windsurfrules$|(^|/)\.windsurf/rules/.*\.(md|txt)$", re.IGNORECASE),
+        re.compile(
+            r"(^|/)\.windsurfrules$|(^|/)\.windsurf/(rules|workflows|skills)/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
     ),
     (
         "cline-roo",
-        re.compile(r"(^|/)(\.clinerules|\.roorules)$|(^|/)(\.clinerules|\.roorules)/.*\.(md|txt)$", re.IGNORECASE),
+        re.compile(
+            r"(^|/)(\.clinerules|\.roorules|\.roomodes|\.kilocoderules)$|"
+            r"(^|/)(\.clinerules|\.roorules|\.roo/rules(-[^/]+)?|\.kilocode/rules)/.*\.(md|mdc|txt)$",
+            re.IGNORECASE,
+        ),
     ),
     (
         "copilot",
         re.compile(
-            r"(^|/)\.github/(copilot-instructions\.md|instructions/.*\.instructions\.md)$",
+            r"(^|/)\.github/(copilot-instructions\.md|instructions/.*\.instructions\.md|"
+            r"prompts/.*\.prompt\.md|agents/.*\.agent\.md)$",
             re.IGNORECASE,
         ),
+    ),
+    (
+        "opencode-pi",
+        re.compile(
+            r"(^|/)\.opencode/.*\.(md|txt)$|(^|/)\.pi/(skills|prompts|agents)/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "kiro-amazonq",
+        re.compile(
+            r"(^|/)\.kiro/steering/.*\.(md|txt)$|(^|/)\.amazonq/rules/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "continue",
+        re.compile(r"(^|/)\.continue/rules/.*\.(md|mdc|txt)$", re.IGNORECASE),
+    ),
+    (
+        "aider",
+        re.compile(r"(^|/)CONVENTIONS\.md$|(^|/)\.aider\.conf\.yml$", re.IGNORECASE),
+    ),
+    (
+        "trae",
+        re.compile(r"(^|/)\.trae/rules/.*\.(md|txt)$", re.IGNORECASE),
+    ),
+    (
+        "junie",
+        re.compile(r"(^|/)\.junie/(guidelines\.md|rules/.*\.(md|txt))$", re.IGNORECASE),
+    ),
+    (
+        "zed",
+        re.compile(r"(^|/)\.rules$", re.IGNORECASE),
+    ),
+    (
+        "openhands",
+        re.compile(r"(^|/)\.openhands/microagents/.*\.(md|txt)$", re.IGNORECASE),
     ),
     (
         "generic-skills-prompts",
@@ -107,10 +192,32 @@ TEST_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Relative markdown link or backtick-quoted local file path with an extension
-LOCAL_PATH_REF_RE = re.compile(
-    r"`([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.(?:md|py|ts|tsx|js|mjs|cjs|sh|json|ya?ml|toml))`"
+KNOWN_LOCAL_EXT_RE = re.compile(
+    r"\.(md|mdc|py|ts|tsx|js|mjs|cjs|sh|json|ya?ml|toml|txt)$",
+    re.IGNORECASE,
 )
+BACKTICK_PATH_RE = re.compile(r"`([^`\s]+)`")
+MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+AIDER_SECRET_LINE_RE = re.compile(r"\b(api[-_]?key|token|secret|password|auth)\b", re.IGNORECASE)
+CLAUDE_IMPORT_RE = re.compile(r"(?:^|[\s`])@([A-Za-z0-9._~/-]+)")
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+
+ROOT_INSTRUCTION_FILES: dict[str, str] = {
+    "CLAUDE.md": "claude-code",
+    "AGENTS.md": "codex-agents",
+    "GEMINI.md": "antigravity-gemini",
+    ".cursorrules": "cursor",
+    ".windsurfrules": "windsurf",
+    ".clinerules": "cline-roo",
+    ".roorules": "cline-roo",
+    ".kilocoderules": "cline-roo",
+    ".github/copilot-instructions.md": "copilot",
+    "CONVENTIONS.md": "aider",
+    ".junie/guidelines.md": "junie",
+    ".rules": "zed",
+}
 
 PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     (
@@ -261,12 +368,24 @@ HARNESS_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
 
 
 def is_sensitive(rel_posix: str) -> bool:
-    return bool(SENSITIVE_FILE_RE.search(rel_posix))
+    rel_norm = rel_posix.replace("\\", "/")
+    if SENSITIVE_FILE_RE.search(rel_norm):
+        return True
+    basename = rel_norm.rsplit("/", 1)[-1]
+    lower = basename.lower()
+    is_config_or_extensionless = bool(SECRET_TOKEN_EXT_RE.search(basename)) or "." not in basename.lstrip(".")
+    if is_config_or_extensionless:
+        if "secret" in lower:
+            return True
+        if "token" in lower and not NON_SENSITIVE_TOKEN_NAME_RE.search(basename):
+            return True
+    return False
 
 
 def detect_harness(rel_posix: str) -> str | None:
+    rel_norm = rel_posix.replace("\\", "/")
     for harness, pattern in HARNESS_SURFACE_MATCHERS:
-        if pattern.search(rel_posix):
+        if pattern.search(rel_norm):
             return harness
     return None
 
@@ -275,23 +394,351 @@ def is_binary_bytes(sample: bytes) -> bool:
     return b"\x00" in sample
 
 
+def decode_text_safe(raw: bytes) -> tuple[str, bool]:
+    """Decode bytes as UTF-8; return (text, is_binary)."""
+    if is_binary_bytes(raw[:4096]):
+        return "", True
+    text = raw.decode("utf-8", errors="replace")
+    if text and (text.count("\ufffd") / len(text)) > 0.25:
+        return "", True
+    return text, False
+
+
+def parse_yaml_frontmatter(lines: list[str]) -> dict[str, str]:
+    """Minimal zero-dep YAML frontmatter key/value parser for rule files."""
+    if not lines:
+        return {}
+    first = lines[0].lstrip("\ufeff").strip()
+    if first != "---":
+        return {}
+    meta: dict[str, str] = {}
+    for line in lines[1:60]:
+        stripped = line.strip()
+        if stripped == "---":
+            return meta
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" in stripped and not line.startswith((" ", "\t", "-")):
+            k, v = stripped.split(":", 1)
+            val = v.strip()
+            if val and val[0] not in ("'", '"') and "#" in val:
+                val = val.split("#", 1)[0].strip()
+            meta[k.strip().lower()] = val.strip("'\"")
+    return {}
+
+
+def _clean_candidate_ref(raw_ref: str, require_path_shape: bool) -> str | None:
+    ref = raw_ref.strip().replace("\\", "/")
+    if not ref:
+        return None
+    if WINDOWS_DRIVE_RE.match(ref):
+        return None
+    if ref.startswith(("http://", "https://", "mailto:", "tel:", "data:", "javascript:", "file://", "#", "/", "~")):
+        return None
+    ref = ref.split("#", 1)[0].split("?", 1)[0]
+    if not ref:
+        return None
+    if any(ch in ref for ch in ("*", "<", ">", "{", "}", "$", "[", "]", "|", "\"", "'")):
+        return None
+    if "..." in ref:
+        return None
+    while ref.startswith("./"):
+        ref = ref[2:]
+    if not ref or ref == ".":
+        return None
+    parts = [p for p in ref.split("/") if p]
+    if ".." in parts:
+        return None
+    if ref.startswith(("path/to/", "your-", "your_", "example/")):
+        return None
+    if require_path_shape:
+        if "/" not in ref and not KNOWN_LOCAL_EXT_RE.search(ref):
+            return None
+    else:
+        if "/" not in ref or not KNOWN_LOCAL_EXT_RE.search(ref):
+            return None
+    return ref
+
+
+def _iter_non_fenced_lines(lines: list[str]):
+    """Yield (1-based lineno, line) skipping fenced Markdown code blocks."""
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in enumerate(lines, start=1):
+        m = FENCE_RE.match(line)
+        if m:
+            marker = m.group(1)
+            ch, length = marker[0], len(marker)
+            if fence_char is None:
+                fence_char, fence_len = ch, length
+                continue
+            if ch == fence_char and length >= fence_len and line.strip() == marker:
+                fence_char, fence_len = None, 0
+                continue
+        if fence_char is not None:
+            continue
+        yield lineno, line
+
+
 def check_stale_local_paths(root: Path, rel_file: str, lines: list[str], max_hits: int = 20) -> list[dict[str, str]]:
-    """Static check for backtick-referenced relative paths that no longer exist in repo."""
+    """Static check for backtick local paths and Markdown relative links missing on disk."""
     stale: list[dict[str, str]] = []
     file_dir = (root / rel_file).parent
-    for lineno, line in enumerate(lines, start=1):
-        for m in LOCAL_PATH_REF_RE.finditer(line):
-            ref = m.group(1)
-            if ref.startswith(("http", "/")) or "*" in ref or "<" in ref or ".." in ref or ref.startswith("path/to/"):
+    for lineno, line in _iter_non_fenced_lines(lines):
+        seen_on_line: set[str] = set()
+        candidates: list[tuple[str, bool]] = [
+            (m.group(1), True) for m in MARKDOWN_LINK_RE.finditer(line)
+        ] + [
+            (m.group(1), False) for m in BACKTICK_PATH_RE.finditer(line)
+        ]
+        for raw_ref, is_md_link in candidates:
+            clean = _clean_candidate_ref(raw_ref, require_path_shape=is_md_link)
+            if not clean or clean in seen_on_line or is_sensitive(clean):
                 continue
-            # Check relative to repo root or relative to the file's directory
-            cand_root = root / ref
-            cand_local = file_dir / ref
+            seen_on_line.add(clean)
+            cand_root = root / clean.rstrip("/")
+            cand_local = file_dir / clean.rstrip("/")
             if not cand_root.exists() and not cand_local.exists():
-                stale.append({"location": f"{rel_file}:{lineno}", "ref": ref})
+                stale.append({"location": f"{rel_file}:{lineno}", "ref": clean})
                 if len(stale) >= max_hits:
                     return stale
     return stale
+
+
+def _check_aider_conf(root: Path, rel_file: str, lines: list[str]) -> list[dict[str, str]]:
+    """Inspect .aider.conf.yml `read:` pointers while redacting/skipping secret lines."""
+    checks: list[dict[str, str]] = []
+    in_read_list = False
+    for lineno, line in enumerate(lines, start=1):
+        if AIDER_SECRET_LINE_RE.search(line):
+            in_read_list = False
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.match(r"^read\s*:", stripped, re.IGNORECASE):
+            val = stripped.split(":", 1)[1].strip()
+            if not val:
+                in_read_list = True
+                continue
+            in_read_list = False
+            targets = [v.strip().strip("'\"") for v in val.strip("[]").split(",") if v.strip()]
+            for t in targets:
+                clean = _clean_candidate_ref(t, require_path_shape=True)
+                if clean and not (root / clean).exists():
+                    checks.append(
+                        {
+                            "check": "aider_missing_read_ref",
+                            "harness": "aider",
+                            "severity": "high",
+                            "location": f"{rel_file}:{lineno}",
+                            "detail": f".aider.conf.yml `read` target `{clean}` does not exist on disk.",
+                        }
+                    )
+        elif in_read_list and line.startswith((" ", "\t", "-")):
+            item = stripped.lstrip("-").strip().strip("'\"")
+            clean = _clean_candidate_ref(item, require_path_shape=True)
+            if clean and not (root / clean).exists():
+                checks.append(
+                    {
+                        "check": "aider_missing_read_ref",
+                        "harness": "aider",
+                        "severity": "high",
+                        "location": f"{rel_file}:{lineno}",
+                        "detail": f".aider.conf.yml `read` target `{clean}` does not exist on disk.",
+                    }
+                )
+        elif not line.startswith((" ", "\t")):
+            in_read_list = False
+    return checks
+
+
+def run_harness_specific_checks(
+    root: Path,
+    prompt_records: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Deterministic per-harness checks (0-token) using parsed file metadata and structure."""
+    checks: list[dict[str, str]] = []
+    paths_set = {rec["path"] for rec in prompt_records}
+
+    # Cursor checks
+    cursor_rules_files = [
+        rec for rec in prompt_records if re.match(r"(^|/)\.cursor/rules/.*\.(mdc|md)$", rec["path"], re.I)
+    ]
+    if ".cursorrules" in paths_set and cursor_rules_files:
+        checks.append(
+            {
+                "check": "cursor_legacy_coexistence",
+                "harness": "cursor",
+                "severity": "medium",
+                "location": ".cursorrules",
+                "detail": "Deprecated `.cursorrules` coexists with `.cursor/rules/`; migrate rules into `.cursor/rules/*.mdc` and retire `.cursorrules`.",
+            }
+        )
+    for rec in cursor_rules_files:
+        meta = rec["meta"]
+        if meta.get("alwaysapply", "").lower() == "true":
+            checks.append(
+                {
+                    "check": "cursor_always_apply",
+                    "harness": "cursor",
+                    "severity": "medium",
+                    "location": rec["path"],
+                    "detail": "Cursor rule sets `alwaysApply: true` (loaded every turn); scope with `globs:` or `description:` unless truly repo-wide.",
+                }
+            )
+
+    # Windsurf checks
+    windsurf_rules_files = [
+        rec for rec in prompt_records if re.match(r"(^|/)\.windsurf/rules/.*\.md$", rec["path"], re.I)
+    ]
+    if ".windsurfrules" in paths_set and windsurf_rules_files:
+        checks.append(
+            {
+                "check": "windsurf_legacy_coexistence",
+                "harness": "windsurf",
+                "severity": "medium",
+                "location": ".windsurfrules",
+                "detail": "Deprecated `.windsurfrules` coexists with `.windsurf/rules/`; consolidate into `.windsurf/rules/*.md`.",
+            }
+        )
+    for rec in windsurf_rules_files:
+        meta = rec["meta"]
+        trigger = meta.get("trigger", "").lower()
+        activation = meta.get("activation", "").lower()
+        always_on = meta.get("always_on", "").lower() == "true" or meta.get("alwayson", "").lower() == "true"
+        top_preview = "\n".join(rec["lines"][:8]).lower()
+        if trigger == "always_on" or activation == "always_on" or always_on or "trigger: always on" in top_preview:
+            checks.append(
+                {
+                    "check": "windsurf_always_on",
+                    "harness": "windsurf",
+                    "severity": "medium",
+                    "location": rec["path"],
+                    "detail": "Windsurf rule uses `Always On` activation; switch path/task-specific rules to `Glob` or `Model Decision`.",
+                }
+            )
+
+    # Copilot checks
+    copilot_scoped = [
+        rec for rec in prompt_records if re.match(r"(^|/)\.github/instructions/.*\.instructions\.md$", rec["path"], re.I)
+    ]
+    for rec in prompt_records:
+        if rec["path"].lower() == ".github/copilot-instructions.md":
+            if rec["lines_count"] > 150 and not copilot_scoped:
+                checks.append(
+                    {
+                        "check": "copilot_oversized_global",
+                        "harness": "copilot",
+                        "severity": "medium",
+                        "location": rec["path"],
+                        "detail": (
+                            f"`.github/copilot-instructions.md` is {rec['lines_count']} lines with no scoped "
+                            "`.github/instructions/*.instructions.md`; split language/path rules using `applyTo:`."
+                        ),
+                    }
+                )
+    for rec in copilot_scoped:
+        if "applyto" not in rec["meta"]:
+            checks.append(
+                {
+                    "check": "copilot_missing_apply_to",
+                    "harness": "copilot",
+                    "severity": "medium",
+                    "location": rec["path"],
+                    "detail": "Copilot `.instructions.md` file is missing `applyTo:` glob in YAML frontmatter.",
+                }
+            )
+
+    # Claude Code checks
+    for rec in prompt_records:
+        rel = rec["path"]
+        if re.match(r"(^|/)CLAUDE(\.local)?\.md$", rel, re.I):
+            file_dir = (root / rel).parent
+            for lineno, line in _iter_non_fenced_lines(rec["lines"]):
+                for m in CLAUDE_IMPORT_RE.finditer(line):
+                    raw_imp = m.group(1).rstrip(".,;:)`\"'")
+                    if raw_imp.startswith(("~", "/")):
+                        continue
+                    if not (raw_imp.startswith("./") or KNOWN_LOCAL_EXT_RE.search(raw_imp)):
+                        continue
+                    clean_imp = _clean_candidate_ref(raw_imp, require_path_shape=True)
+                    if not clean_imp:
+                        continue
+                    if not (root / clean_imp).exists() and not (file_dir / clean_imp).exists():
+                        checks.append(
+                            {
+                                "check": "claude_missing_import",
+                                "harness": "claude-code",
+                                "severity": "high",
+                                "location": f"{rel}:{lineno}",
+                                "detail": f"Claude Code `@import` target `{raw_imp}` was not found on disk.",
+                            }
+                        )
+        elif re.match(r"(^|/)\.claude/rules/.*\.md$", rel, re.I):
+            if rec["lines_count"] > 60 and "paths" not in rec["meta"]:
+                checks.append(
+                    {
+                        "check": "claude_unscoped_large_rule",
+                        "harness": "claude-code",
+                        "severity": "medium",
+                        "location": rel,
+                        "detail": (
+                            f"Large `.claude/rules/` file ({rec['lines_count']} lines) has no `paths:` frontmatter "
+                            "and loads every session; add `paths:` globs or move to `.claude/skills/`."
+                        ),
+                    }
+                )
+
+    # Codex override coexistence in the same directory
+    agents_dirs: dict[str, set[str]] = {}
+    for rec in prompt_records:
+        fname = rec["path"].rsplit("/", 1)[-1]
+        parent = rec["path"].rsplit("/", 1)[0] if "/" in rec["path"] else "."
+        if fname in ("AGENTS.md", "AGENTS.override.md"):
+            agents_dirs.setdefault(parent, set()).add(fname)
+    for parent, names in sorted(agents_dirs.items()):
+        if {"AGENTS.md", "AGENTS.override.md"}.issubset(names):
+            loc = f"{parent}/AGENTS.override.md" if parent != "." else "AGENTS.override.md"
+            checks.append(
+                {
+                    "check": "codex_override_coexistence",
+                    "harness": "codex-agents",
+                    "severity": "info",
+                    "location": loc,
+                    "detail": "`AGENTS.override.md` coexists with `AGENTS.md` in the same directory; verify override intent and avoid stale shadowing.",
+                }
+            )
+
+    # Aider .aider.conf.yml read: checks
+    for rec in prompt_records:
+        if rec["path"].lower().endswith(".aider.conf.yml"):
+            checks.extend(_check_aider_conf(root, rec["path"], rec["lines"]))
+
+    # Cross-harness root instruction drift
+    root_hits: list[tuple[str, str]] = []
+    for rec in prompt_records:
+        rel_norm = rec["path"]
+        for root_path, harness_name in ROOT_INSTRUCTION_FILES.items():
+            if rel_norm.lower() == root_path.lower():
+                root_hits.append((rel_norm, harness_name))
+    distinct_harnesses = {h for _, h in root_hits}
+    if len(distinct_harnesses) >= 2:
+        files_list = ", ".join(f"`{p}`" for p, _ in sorted(root_hits))
+        checks.append(
+            {
+                "check": "cross_harness_instruction_drift",
+                "harness": "multi-harness",
+                "severity": "medium",
+                "location": root_hits[0][0],
+                "detail": (
+                    f"Multiple root instruction files coexist ({files_list}); audit for cross-harness drift and consider "
+                    "a single source of truth with symlinks or thin pointers."
+                ),
+            }
+        )
+
+    return checks
 
 
 def scan_repo(
@@ -300,15 +747,19 @@ def scan_repo(
     max_file_bytes: int = 512_000,
     max_hits_per_pattern: int = 30,
     include_tests: bool = False,
+    max_files: int = 5000,
 ) -> dict[str, Any]:
     root = root.resolve()
     prompt_files: list[dict[str, Any]] = []
+    prompt_records: list[dict[str, Any]] = []
     harnesses_detected: set[str] = set()
     code_files: list[str] = []
     excluded_sensitive: list[str] = []
     skipped_symlinks: list[str] = []
     skipped_large_or_bin: list[str] = []
     stale_path_candidates: list[dict[str, str]] = []
+    files_walked = 0
+    truncated = False
 
     prompt_findings: dict[str, dict[str, Any]] = {
         key: {"description": desc, "count": 0, "hits": []}
@@ -320,6 +771,8 @@ def scan_repo(
     }
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if truncated:
+            break
         cur_dir = Path(dirpath)
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
@@ -334,6 +787,11 @@ def scan_repo(
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
+            if max_files > 0 and files_walked >= max_files:
+                truncated = True
+                break
+            files_walked += 1
+
             fpath = cur_dir / fname
             rel = fpath.relative_to(root).as_posix()
             if fpath.is_symlink():
@@ -360,29 +818,43 @@ def scan_repo(
                     skipped_large_or_bin.append(f"{rel} ({size}B)")
                     continue
                 raw = fpath.read_bytes()
-                if is_binary_bytes(raw[:4096]):
+                text, is_bin = decode_text_safe(raw)
+                if is_bin:
                     skipped_large_or_bin.append(f"{rel} (binary)")
                     continue
-                text = raw.decode("utf-8", errors="replace")
             except OSError:
                 continue
 
             lines = text.splitlines()
+            is_aider_conf = rel.lower().endswith(".aider.conf.yml")
             if is_prompt and harness_kind is not None:
                 harnesses_detected.add(harness_kind)
+                effective_lines = (
+                    [ln for ln in lines if not AIDER_SECRET_LINE_RE.search(ln)] if is_aider_conf else lines
+                )
+                effective_chars = sum(len(ln) for ln in effective_lines) if is_aider_conf else len(text)
                 prompt_files.append(
                     {
                         "path": rel,
                         "harness": harness_kind,
                         "lines": len(lines),
-                        "chars": len(text),
-                        "approx_tokens": max(1, len(text) // 4),
+                        "chars": effective_chars,
+                        "approx_tokens": max(1, effective_chars // 4) if effective_chars > 0 else 0,
+                    }
+                )
+                prompt_records.append(
+                    {
+                        "path": rel,
+                        "harness": harness_kind,
+                        "lines": lines,
+                        "lines_count": len(lines),
+                        "meta": parse_yaml_frontmatter(lines) if not is_aider_conf else {},
                     }
                 )
             if is_code:
                 code_files.append(rel)
 
-            if is_prompt and mode in ("prompt", "full"):
+            if is_prompt and not is_aider_conf and mode in ("prompt", "full"):
                 if len(stale_path_candidates) < 25:
                     stale_path_candidates.extend(
                         check_stale_local_paths(root, rel, lines, max_hits=25 - len(stale_path_candidates))
@@ -416,6 +888,9 @@ def scan_repo(
                                     }
                                 )
 
+    harness_specific_checks = (
+        run_harness_specific_checks(root, prompt_records) if mode in ("prompt", "full") else []
+    )
     total_prompt_tokens = sum(f["approx_tokens"] for f in prompt_files)
     return {
         "root": str(root),
@@ -426,6 +901,9 @@ def scan_repo(
             "prompt_approx_tokens_total": total_prompt_tokens,
             "prompt_files": sorted(prompt_files, key=lambda x: x["chars"], reverse=True),
             "code_files_count": len(code_files),
+            "files_walked": files_walked,
+            "max_files": max_files,
+            "truncated": truncated,
         },
         "exclusions": {
             "sensitive_files_skipped": excluded_sensitive,
@@ -437,6 +915,7 @@ def scan_repo(
             ),
         },
         "stale_path_candidates": stale_path_candidates,
+        "harness_specific_checks": harness_specific_checks,
         "prompt_signals": {k: v for k, v in prompt_findings.items() if v["count"] > 0},
         "harness_signals": {k: v for k, v in harness_findings.items() if v["count"] > 0},
     }
@@ -453,8 +932,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Prompt surface**: {inv['prompt_files_count']} files (~{inv['prompt_approx_tokens_total']:,} approx tokens)",
         f"- **Code surface**: {inv['code_files_count']} files",
         f"- **Security exclusion**: {report['exclusions']['notice']}",
-        "",
     ]
+    if inv.get("truncated"):
+        out.append(
+            f"- **Scale guardrail**: Scan truncated at `--max-files {inv['max_files']}` "
+            f"({inv['files_walked']} files walked; pass `--max-files 0` to scan all)."
+        )
+    out.append("")
 
     if inv["prompt_files"]:
         out.append("## Largest Prompt / Instruction Files")
@@ -462,6 +946,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         out.append("| --- | --- | ---: | ---: |")
         for item in inv["prompt_files"][:15]:
             out.append(f"| `{item['path']}` | `{item['harness']}` | {item['lines']} | {item['approx_tokens']:,} |")
+        out.append("")
+
+    if report["harness_specific_checks"]:
+        out.append("## Harness-Specific Checks (Deterministic)")
+        for item in report["harness_specific_checks"]:
+            out.append(
+                f"- **[{item['severity'].upper()}] `{item['check']}`** (`{item['harness']}`) "
+                f"at `{item['location']}` — {item['detail']}"
+            )
         out.append("")
 
     if report["stale_path_candidates"]:
@@ -483,11 +976,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         for sig_name, data in sorted(signals.items(), key=lambda kv: kv[1]["count"], reverse=True):
             out.append(f"### `{sig_name}` — {data['count']} match(es)")
             out.append(f"> {data['description']}")
-            for hit in data["hits"][:10]:
+            shown = data["hits"][:10]
+            for hit in shown:
                 snippet = hit["snippet"].replace("|", "\\|")
                 out.append(f"- `{hit['location']}`: `{snippet}`")
-            if data["count"] > len(data["hits"][:10]):
-                out.append(f"- *(showing first 10 of {data['count']} matches; run `--format json` for more)*")
+            if len(data["hits"]) > len(shown):
+                out.append(
+                    f"- *(showing first {len(shown)} of {len(data['hits'])} matched lines "
+                    f"({data['count']} total hits); run `--format json` for more)*"
+                )
             out.append("")
 
     return "\n".join(out)
@@ -515,6 +1012,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Include test files when scanning harness code signals",
     )
+    parser.add_argument(
+        "--max-files",
+        type=int,
+        default=5000,
+        help="Maximum non-symlink files to walk before truncating (0 = unlimited, default: 5000)",
+    )
     args = parser.parse_args(argv)
 
     target = Path(args.path)
@@ -524,8 +1027,16 @@ def main(argv: list[str] | None = None) -> int:
     if target.is_symlink():
         print(f"Error: refusing to scan symlink root directly: {target} (pass resolved path)", file=sys.stderr)
         return 2
+    if args.max_files < 0:
+        print("Error: --max-files must be >= 0", file=sys.stderr)
+        return 2
 
-    report = scan_repo(target, mode=args.mode, include_tests=args.include_tests)
+    report = scan_repo(
+        target,
+        mode=args.mode,
+        include_tests=args.include_tests,
+        max_files=args.max_files,
+    )
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

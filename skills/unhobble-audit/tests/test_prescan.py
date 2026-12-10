@@ -54,29 +54,64 @@ class PrescanTest(unittest.TestCase):
             "open('notes.md', 'a').write('hi')\n",
             encoding="utf-8",
         )
+        # Normal token/credential-named code/docs must NOT be excluded as secrets
+        (self.root / "token_counting.py").write_text("def count(): return 1\n", encoding="utf-8")
+        (self.root / "tokenizer.py").write_text("def tok(): return []\n", encoding="utf-8")
+        (self.root / "credentials.py").write_text("def load(): return None\n", encoding="utf-8")
+        (self.root / "tokenizer.json").write_text('{"vocab": {}}', encoding="utf-8")
+        (self.root / "design-tokens.json").write_text('{"color": "#fff"}', encoding="utf-8")
+        (self.root / "prompts").mkdir()
+        (self.root / "prompts" / "token_budget.md").write_text("# Budget\nKeep concise.\n", encoding="utf-8")
+
         # Test files should be excluded from harness code signals by default
         (self.root / "tests").mkdir()
         (self.root / "tests" / "test_demo.py").write_text("import time\ntime.sleep(5)\n", encoding="utf-8")
 
         # Sensitive files must never be opened or reported as findings
-        (self.root / ".env").write_text("CRITICAL MUST SECRET_KEY=12345\n", encoding="utf-8")
-        (self.root / ".mcp.json").write_text('{"mcpServers":{"x":{"env":{"TOKEN":"abc"}}}}', encoding="utf-8")
+        sensitive_samples = {
+            ".env": "CRITICAL MUST SECRET_KEY=12345\n",
+            ".mcp.json": '{"mcpServers":{"x":{"env":{"TOKEN":"abc"}}}}',
+            ".claude.json": '{"oauthAccount":{"email":"a@b.com"}}',
+            ".npmrc": "//registry.npmjs.org/:_authToken=SECRET_NPM\n",
+            ".netrc": "machine api.example.com password SECRET_NETRC\n",
+            "auth.json": '{"token":"SECRET_AUTH"}',
+            "codex/auth.json": '{"OPENAI_API_KEY":"SECRET_CODEX"}',
+            "credentials.yaml": "api_key: SECRET_CRED\n",
+            "app_secrets.json": '{"k":"SECRET_JSON"}',
+            "oauth_token.txt": "SECRET_TOKEN_TXT\n",
+            "deploy.p8": "PRIVATE KEY DATA\n",
+            "kubeconfig": "token: SECRET_KUBE\n",
+        }
+        for rel, body in sensitive_samples.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
 
         res = self._run("--mode", "full", "--format", "json")
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
 
         harnesses = set(data["inventory"]["harnesses_detected"])
-        for expected in ("claude-code", "cursor", "antigravity-gemini", "copilot"):
+        for expected in ("claude-code", "cursor", "antigravity-gemini", "copilot", "generic-skills-prompts"):
             self.assertIn(expected, harnesses)
 
-        self.assertEqual(data["inventory"]["code_files_count"], 1)
+        # agent.py + token_counting.py + tokenizer.py + credentials.py = 4 code files
+        self.assertEqual(data["inventory"]["code_files_count"], 4)
         self.assertNotIn("fire_then_poll", data["harness_signals"])
 
         excluded = set(data["exclusions"]["sensitive_files_skipped"])
-        self.assertIn(".env", excluded)
-        self.assertIn(".mcp.json", excluded)
-        self.assertNotIn("SECRET_KEY", res.stdout)
+        for rel in sensitive_samples:
+            self.assertIn(rel, excluded)
+        for non_secret in (
+            "token_counting.py",
+            "tokenizer.py",
+            "credentials.py",
+            "tokenizer.json",
+            "design-tokens.json",
+            "prompts/token_budget.md",
+        ):
+            self.assertNotIn(non_secret, excluded)
+        self.assertNotIn("SECRET_", res.stdout)
 
         stale_refs = [item["ref"] for item in data["stale_path_candidates"]]
         self.assertIn("scripts/missing_helper.py", stale_refs)
@@ -95,19 +130,196 @@ class PrescanTest(unittest.TestCase):
         for key in ("step_or_turn_cap", "thinking_fossil", "forced_tool_choice", "countdown_injection", "non_idempotent_append"):
             self.assertIn(key, data["harness_signals"])
 
-    def test_skips_symlinks(self) -> None:
-        outside = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False)
-        try:
-            outside.write("CRITICAL MUST NEVER\n")
-            outside.close()
-            os.symlink(outside.name, self.root / "CLAUDE.md")
-            res = self._run("--mode", "prompt", "--format", "json")
-            self.assertEqual(res.returncode, 0, res.stderr)
-            data = json.loads(res.stdout)
-            self.assertEqual(data["inventory"]["prompt_files_count"], 0)
-            self.assertIn("CLAUDE.md", data["exclusions"]["symlinks_skipped"])
-        finally:
-            os.unlink(outside.name)
+    def test_detects_all_additional_harnesses(self) -> None:
+        files = {
+            ".windsurf/rules/ws.md": "# Windsurf\n",
+            ".roomodes": '{"customModes":[]}\n',
+            ".roo/rules/r.md": "# Roo\n",
+            ".opencode/commands/check.md": "# OpenCode\n",
+            ".kiro/steering/arch.md": "# Kiro\n",
+            ".amazonq/rules/q.md": "# Amazon Q\n",
+            ".continue/rules/c.md": "# Continue\n",
+            "CONVENTIONS.md": "# Aider\n",
+            ".trae/rules/t.md": "# Trae\n",
+            ".junie/guidelines.md": "# Junie\n",
+            ".rules": "# Zed\n",
+            ".openhands/microagents/oh.md": "---\ntriggers:\n  - test\n---\n# OpenHands\n",
+        }
+        for rel, body in files.items():
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+
+        res = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        harnesses = set(data["inventory"]["harnesses_detected"])
+        for expected in (
+            "windsurf",
+            "cline-roo",
+            "opencode-pi",
+            "kiro-amazonq",
+            "continue",
+            "aider",
+            "trae",
+            "junie",
+            "zed",
+            "openhands",
+        ):
+            self.assertIn(expected, harnesses)
+
+    def test_harness_specific_checks_all_families(self) -> None:
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "real.md").write_text("# Real\n", encoding="utf-8")
+
+        # Claude Code: missing @import (ignore @scope/pkg and emails) + large unscoped rule
+        (self.root / "CLAUDE.md").write_text(
+            "Import @docs/real.md and @docs/missing_import.md.\n"
+            "Install `@anthropic-ai/sdk` or email dev@example.com.\n",
+            encoding="utf-8",
+        )
+        (self.root / ".claude" / "rules").mkdir(parents=True)
+        (self.root / ".claude" / "rules" / "large.md").write_text(
+            "\n".join(f"- rule line {i}" for i in range(70)) + "\n",
+            encoding="utf-8",
+        )
+
+        # Codex: AGENTS.md + AGENTS.override.md coexistence
+        (self.root / "AGENTS.md").write_text("# Codex\n", encoding="utf-8")
+        (self.root / "AGENTS.override.md").write_text("# Override\n", encoding="utf-8")
+
+        # Cursor: alwaysApply: true (with inline YAML comment) + legacy .cursorrules coexistence
+        (self.root / ".cursorrules").write_text("legacy\n", encoding="utf-8")
+        (self.root / ".cursor" / "rules").mkdir(parents=True)
+        (self.root / ".cursor" / "rules" / "ts.mdc").write_text(
+            "---\ndescription: TS\nalwaysApply: true # always loaded\n---\nUse strict types.\n",
+            encoding="utf-8",
+        )
+
+        # Windsurf: trigger: always_on + legacy .windsurfrules coexistence
+        (self.root / ".windsurfrules").write_text("legacy\n", encoding="utf-8")
+        (self.root / ".windsurf" / "rules").mkdir(parents=True)
+        (self.root / ".windsurf" / "rules" / "ws.md").write_text(
+            "---\ntrigger: always_on\n---\nFollow style.\n",
+            encoding="utf-8",
+        )
+
+        # Copilot: oversized global (>150 lines) + scoped file missing applyTo
+        # Wait: to test copilot_oversized_global independently, test missing applyTo in separate run below;
+        # here verify missing applyTo when .instructions.md exists.
+        (self.root / ".github" / "instructions").mkdir(parents=True)
+        (self.root / ".github" / "instructions" / "py.instructions.md").write_text(
+            "---\ndescription: Python\n---\nUse typing.\n",
+            encoding="utf-8",
+        )
+
+        # Aider: missing read ref + secret key line that must NEVER leak
+        (self.root / ".aider.conf.yml").write_text(
+            "openai-api-key: SUPER_SECRET_AIDER_KEY\n"
+            "read:\n"
+            "  - docs/real.md\n"
+            "  - docs/missing_aider.md\n",
+            encoding="utf-8",
+        )
+
+        res = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("SUPER_SECRET_AIDER_KEY", res.stdout)
+        data = json.loads(res.stdout)
+        checks = {item["check"]: item for item in data["harness_specific_checks"]}
+        for expected_check in (
+            "claude_missing_import",
+            "claude_unscoped_large_rule",
+            "codex_override_coexistence",
+            "cursor_legacy_coexistence",
+            "cursor_always_apply",
+            "windsurf_legacy_coexistence",
+            "windsurf_always_on",
+            "copilot_missing_apply_to",
+            "aider_missing_read_ref",
+            "cross_harness_instruction_drift",
+        ):
+            self.assertIn(expected_check, checks)
+        self.assertIn("docs/missing_import.md", checks["claude_missing_import"]["detail"])
+
+    def test_copilot_oversized_global_check(self) -> None:
+        (self.root / ".github").mkdir(parents=True)
+        (self.root / ".github" / "copilot-instructions.md").write_text(
+            "\n".join(f"- rule {i}" for i in range(160)) + "\n",
+            encoding="utf-8",
+        )
+        res = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        check_names = [item["check"] for item in data["harness_specific_checks"]]
+        self.assertIn("copilot_oversized_global", check_names)
+
+    def test_stale_path_false_positives_and_markdown_links(self) -> None:
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "real.md").write_text("# Real\n", encoding="utf-8")
+        (self.root / "AGENTS.md").write_text(
+            "# Paths\n"
+            "- Valid dot-slash + anchor: `./docs/real.md#section?v=1`\n"
+            "- Valid markdown link: [Real](./docs/real.md#top)\n"
+            "- Template placeholders: `{lang}/guide.md`, `<path>/run.py`, `$ROOT/cfg.json`, `path/to/example.py`\n"
+            "- Windows drive & sensitive config refs: `C:\\Users\\dev\\app.py`, `.claude/settings.json`\n"
+            "- Broken markdown link: [Gone](docs/gone_link.md#intro)\n"
+            "- Broken backslash ref: `scripts\\missing_win.py`\n"
+            "```bash\n"
+            "# Inside fenced code block: ignore `fake/in_code_block.py` and [x](fake/link.md)\n"
+            "```\n",
+            encoding="utf-8",
+        )
+        res = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        stale_refs = [item["ref"] for item in data["stale_path_candidates"]]
+        self.assertIn("docs/gone_link.md", stale_refs)
+        self.assertIn("scripts/missing_win.py", stale_refs)
+        for not_stale in (
+            "docs/real.md",
+            "{lang}/guide.md",
+            "<path>/run.py",
+            "path/to/example.py",
+            "C:/Users/dev/app.py",
+            ".claude/settings.json",
+            "fake/in_code_block.py",
+            "fake/link.md",
+        ):
+            self.assertNotIn(not_stale, stale_refs)
+
+    def test_scale_guardrail_empty_dir_binary_and_symlink_loop(self) -> None:
+        # Empty dir
+        res_empty = self._run("--mode", "full", "--format", "json")
+        self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+        empty_data = json.loads(res_empty.stdout)
+        self.assertEqual(empty_data["inventory"]["prompt_files_count"], 0)
+        self.assertFalse(empty_data["inventory"]["truncated"])
+
+        # Symlink loop + binary prompt + max-files cap
+        (self.root / "dir_a").mkdir()
+        (self.root / "dir_b").mkdir()
+        os.symlink(self.root / "dir_b", self.root / "dir_a" / "to_b")
+        os.symlink(self.root / "dir_a", self.root / "dir_b" / "to_a")
+        (self.root / "prompts").mkdir()
+        (self.root / "prompts" / "bad.md").write_bytes(b"\xff\xfe\x00\x00binary")
+        for i in range(5):
+            (self.root / f"f{i}.py").write_text("x = 1\n", encoding="utf-8")
+
+        res = self._run("--mode", "full", "--max-files", "3", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["inventory"]["truncated"])
+        self.assertEqual(data["inventory"]["files_walked"], 3)
+
+        # Full scan handles symlink loop & binary cleanly without hanging
+        res_full = self._run("--mode", "full", "--max-files", "0", "--format", "json")
+        self.assertEqual(res_full.returncode, 0, res_full.stderr)
+        full_data = json.loads(res_full.stdout)
+        self.assertFalse(full_data["inventory"]["truncated"])
+        self.assertIn("dir_a/to_b", full_data["exclusions"]["symlinks_skipped"])
+        self.assertIn("dir_b/to_a", full_data["exclusions"]["symlinks_skipped"])
+        self.assertIn("prompts/bad.md (binary)", full_data["exclusions"]["large_or_binary_skipped"])
 
     def test_markdown_output_on_clean_repo(self) -> None:
         (self.root / "AGENTS.md").write_text(

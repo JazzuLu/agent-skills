@@ -1,6 +1,6 @@
 # Cross-Harness Anti-Pattern Reference & Keep-List Matrix
 
-Adapted from real-world agent engineering and Anthropic's `prompt-audit` / `harness-audit` methodology — generalized so it works across **every agent harness** (Claude Code, Codex CLI, Antigravity / Gemini CLI, OpenCode, Pi, Cursor, Windsurf, Cline / Roo, GitHub Copilot, and custom API harnesses) and **every model family**.
+Adapted from real-world agent engineering and Anthropic's `prompt-audit` / `harness-audit` methodology — generalized so it works across **every agent harness** (Claude Code, Codex CLI, Antigravity / Gemini CLI, OpenCode, Pi, Cursor, Windsurf, Cline / Roo Code / Kilo, GitHub Copilot, Kiro / Amazon Q, Continue, Aider, Trae, JetBrains Junie, Zed, OpenHands, and custom API harnesses) and **every model family**. See [`harness-profiles.md`](harness-profiles.md) for per-harness loading mechanics and migration paths.
 
 ---
 
@@ -36,7 +36,7 @@ Always grade each file against the **model tier that actually reads it**:
 
 ### Group P2 — Brittle Harness Configs & Cross-File Conflicts
 
-Applies across `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `.windsurf/rules/*.md`, `.clinerules`, `.github/copilot-instructions.md`, and `skills/*/SKILL.md`:
+Applies across `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `.windsurf/rules/*.md`, `.clinerules` / `.roorules` / `.roomodes`, `.github/copilot-instructions.md` & `.github/instructions/*.instructions.md`, `.kiro/steering/*.md`, `.continue/rules/*.md`, `CONVENTIONS.md`, `.trae/rules/*.md`, `.junie/guidelines.md`, `.rules`, `.openhands/microagents/*.md`, and `skills/*/SKILL.md`:
 
 | Pattern | Why it hurts | Safe action |
 | --- | --- | --- |
