@@ -332,6 +332,147 @@ class PrescanTest(unittest.TestCase):
         self.assertIn("codex-agents", res.stdout)
         self.assertIn("None matched deterministic pre-scan regexes.", res.stdout)
 
+    def test_taxonomy_labels_align_to_p1_p4_and_h1_h4(self) -> None:
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import prescan  # type: ignore
+        finally:
+            sys.path.pop(0)
+
+        for key, desc, _ in prescan.PROMPT_SIGNALS:
+            self.assertNotIn("P5", desc, f"Unexpected P5 in PROMPT_SIGNALS[{key}]")
+            self.assertNotIn("H6", desc, f"Unexpected H6 in PROMPT_SIGNALS[{key}]")
+            self.assertRegex(desc, r"^P[1-4](/H[1-4])?\s*·", f"Bad taxonomy prefix in PROMPT_SIGNALS[{key}]: {desc}")
+
+        for key, desc, _ in prescan.HARNESS_SIGNALS:
+            self.assertNotIn("P5", desc, f"Unexpected P5 in HARNESS_SIGNALS[{key}]")
+            self.assertNotIn("H6", desc, f"Unexpected H6 in HARNESS_SIGNALS[{key}]")
+            self.assertRegex(desc, r"^H[1-4]\s*·", f"Bad taxonomy prefix in HARNESS_SIGNALS[{key}]: {desc}")
+
+    def test_opencode_and_provider_sensitive_files_excluded(self) -> None:
+        opencode_dir = self.root / "opencode"
+        opencode_dir.mkdir()
+        (opencode_dir / "commands").mkdir()
+        (opencode_dir / "commands" / "check.md").write_text("# Command\n", encoding="utf-8")
+        (opencode_dir / "skills" / "demo").mkdir(parents=True)
+        (opencode_dir / "skills" / "demo" / "SKILL.md").write_text("# Demo Skill\n", encoding="utf-8")
+
+        sensitive_files = {
+            "opencode.json": '{"provider": {"key": "SECRET_OPENCODE"}}',
+            "opencode.jsonc": '// comment\n{"token": "SECRET_JSONC"}',
+            "antigravity-accounts.json": '{"refresh_token": "SECRET_AG"}',
+            "antigravity-accounts.json.bak": '{"refresh_token": "SECRET_AG_BAK"}',
+            "service.json": '{"client_secret": "SECRET_SERVICE"}',
+            "cli.json": '{"api_key": "SECRET_CLI"}',
+            ".opencode/extra-auth.json": '{"token": "SECRET_DOT_OPENCODE"}',
+        }
+        for rel, body in sensitive_files.items():
+            p = opencode_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+
+        res = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), str(opencode_dir), "--mode", "full", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("SECRET_", res.stdout)
+        data = json.loads(res.stdout)
+
+        skipped = set(data["exclusions"]["sensitive_files_skipped"])
+        for rel in sensitive_files:
+            self.assertIn(rel, skipped)
+
+        harnesses = set(data["inventory"]["harnesses_detected"])
+        self.assertIn("opencode-pi", harnesses)
+        self.assertNotIn("generic-skills-prompts", harnesses)
+
+        by_path = {item["path"]: item["harness"] for item in data["inventory"]["prompt_files"]}
+        self.assertEqual(by_path.get("commands/check.md"), "opencode-pi")
+        self.assertEqual(by_path.get("skills/demo/SKILL.md"), "opencode-pi")
+
+    def test_skill_root_relative_path_resolution(self) -> None:
+        skill_dir = self.root / "skills" / "my-skill"
+        (skill_dir / "prompts").mkdir(parents=True)
+        (skill_dir / "references").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("# My Skill\n", encoding="utf-8")
+        (skill_dir / "references" / "bar.md").write_text("# Bar\n", encoding="utf-8")
+        (skill_dir / "prompts" / "foo.md").write_text(
+            "# Foo\nSee `references/bar.md` and [Bar](references/bar.md) and `references/missing.md`.\n",
+            encoding="utf-8",
+        )
+
+        res = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        stale_refs = [item["ref"] for item in data["stale_path_candidates"]]
+        self.assertNotIn("references/bar.md", stale_refs)
+        self.assertIn("references/missing.md", stale_refs)
+
+    def test_dated_model_fossil_and_self_skill_skip_behavior(self) -> None:
+        # Target repo with installed unhobble-audit under .agents and .opencode, plus model fossils
+        (self.root / "AGENTS.md").write_text(
+            "Use claude-opus-4-5, claude-sonnet-4-5, and claude-opus-4.\n",
+            encoding="utf-8",
+        )
+        for rel in (
+            ".agents/skills/unhobble-audit/SKILL.md",
+            ".opencode/skills/unhobble-audit/SKILL.md",
+        ):
+            p = self.root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("CRITICAL MUST NEVER claude-opus-4-5\n", encoding="utf-8")
+
+        res = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+
+        fossil_bucket = data["prompt_signals"]["dated_model_fossil"]
+        self.assertEqual(fossil_bucket["count"], 3)
+        self.assertEqual(len(fossil_bucket["hits"]), 1)
+        self.assertEqual(fossil_bucket["hits"][0]["location"], "AGENTS.md:1")
+
+        prompt_paths = {item["path"] for item in data["inventory"]["prompt_files"]}
+        self.assertNotIn(".agents/skills/unhobble-audit/SKILL.md", prompt_paths)
+        self.assertNotIn(".opencode/skills/unhobble-audit/SKILL.md", prompt_paths)
+        self.assertEqual(
+            set(data["exclusions"]["self_skill_skipped"]),
+            {".agents/skills/unhobble-audit", ".opencode/skills/unhobble-audit"},
+        )
+
+        # OpenCode direct config dir also skips installed skills/unhobble-audit
+        opencode_dir = self.root / "opencode"
+        (opencode_dir / "skills" / "unhobble-audit").mkdir(parents=True)
+        (opencode_dir / "skills" / "unhobble-audit" / "SKILL.md").write_text("CRITICAL\n", encoding="utf-8")
+        res_oc = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), str(opencode_dir), "--mode", "prompt", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_oc.returncode, 0, res_oc.stderr)
+        oc_data = json.loads(res_oc.stdout)
+        self.assertEqual(oc_data["exclusions"]["self_skill_skipped"], ["skills/unhobble-audit"])
+        self.assertEqual(oc_data["inventory"]["prompt_files_count"], 0)
+
+        # Scanning agent-skills itself must NOT skip skills/unhobble-audit
+        repo_dir = self.root / "agent-skills"
+        (repo_dir / "skills" / "unhobble-audit" / "scripts").mkdir(parents=True)
+        (repo_dir / "skills" / "unhobble-audit" / "SKILL.md").write_text("# Unhobble Audit\n", encoding="utf-8")
+        (repo_dir / "skills" / "unhobble-audit" / "scripts" / "prescan.py").write_text("# scanner\n", encoding="utf-8")
+        res_self = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), str(repo_dir), "--mode", "prompt", "--format", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_self.returncode, 0, res_self.stderr)
+        self_data = json.loads(res_self.stdout)
+        self.assertEqual(self_data["exclusions"]["self_skill_skipped"], [])
+        self.assertIn("skills/unhobble-audit/SKILL.md", {f["path"] for f in self_data["inventory"]["prompt_files"]})
+
 
 if __name__ == "__main__":
     unittest.main()

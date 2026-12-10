@@ -65,12 +65,38 @@ SENSITIVE_FILE_RE = re.compile(
     r"(\.credentials(\.[^/]+)?|credentials(\.(json|ya?ml|toml|ini|conf|cfg|env|txt|properties|plist|xml|db|sqlite3?|bak))?)|"
     r"settings(\.[^/]+)?\.json|"
     r"auth\.json|"
+    r"opencode\.jsonc?(\.[^/]+)?|"
+    r"antigravity-accounts\.json[^/]*|"
+    r"service\.json|cli\.json|"
+    r"\.opencode/[^/]+\.jsonc?|"
     r"\.npmrc|\.pypirc|\.netrc|_netrc|\.git-credentials|"
     r"kubeconfig(\.(json|ya?ml|conf|cfg|txt))?|\.kube/config|"
     r"\.aws/credentials|\.docker/config\.json|"
     r"id_(rsa|ed25519|ecdsa|dsa)(\.[^/]+)?|"
     r"[^/]+\.(pem|key|p8|p12|pfx|jks|keystore)"
     r")$",
+    re.IGNORECASE,
+)
+
+HARNESS_CONFIG_ROOT_NAMES = {
+    "opencode",
+    ".opencode",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".windsurf",
+    ".pi",
+}
+
+OPENCODE_DIRECT_DIR_RE = re.compile(
+    r"^(commands|skills|agents|prompts)/.*\.(md|txt)$",
+    re.IGNORECASE,
+)
+
+SELF_INSTALLED_SKILL_RE = re.compile(
+    r"(^|/)\.(agents|opencode|claude|codex|gemini|cursor|windsurf|pi)/skills/unhobble-audit$",
     re.IGNORECASE,
 )
 
@@ -237,7 +263,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "verification_ritual",
-        "P2 · Generic verification ritual (may duplicate native self-checking on frontier models)",
+        "P1 · Generic verification ritual (may duplicate native self-checking on frontier models)",
         re.compile(
             r"\b(double[- ]check your work|re-?verify before|verify (twice|again)|"
             r"be extra (careful|cautious)|do not be lazy|be thorough)\b|"
@@ -247,7 +273,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "reasoning_scaffold",
-        "P3 · Dated reasoning scaffold (redundant or risky on native-thinking models)",
+        "P1 · Dated reasoning scaffold (redundant or risky on native-thinking models)",
         re.compile(
             r"(<(scratchpad|thinking|brainstorm)>|"
             r"\bthink step[- ]by[- ]step\b|"
@@ -259,12 +285,12 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "numbered_choreography",
-        "P4 · Rigid step choreography header (keep only when order is genuinely fragile)",
+        "P1 · Rigid step choreography header (keep only when order is genuinely fragile)",
         re.compile(r"(^|\s)(STEP\s+[0-9]+|第[一二三四五六七八九十0-9]+步)[:：.\s]"),
     ),
     (
         "delegation_mandate",
-        "P4/H2 · Standing delegation mandate (may force expensive sub-agent hops on small tasks)",
+        "P1/H2 · Standing delegation mandate (may force expensive sub-agent hops on small tasks)",
         re.compile(
             r"\b(always (delegate|use a sub-?agent|spawn)|fan out by default|"
             r"(orchestrator|lead|coordinator) (never|must not|does not) (write|edit|code))\b|"
@@ -274,7 +300,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "cadence_or_cap",
-        "P4 · Output-shaping choreography (fixed update cadence, suppressors, or numeric word caps)",
+        "P1 · Output-shaping choreography (fixed update cadence, suppressors, or numeric word caps)",
         re.compile(
             r"\b(every [0-9]+ (tool calls|turns|messages)|"
             r"hold all findings|don'?t narrate|no interim updates|"
@@ -284,21 +310,21 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "dated_model_fossil",
-        "P5 · Retired or pinned model reference in instruction text",
+        "P1 · Retired or pinned model reference in instruction text",
         re.compile(
-            r"\b(claude-(2|3|instant)|claude-(opus|sonnet)-4(-(0|1|2025))?|"
-            r"claude-sonnet-4-5|gpt-3\.5|gpt-4-turbo|o1-preview|gemini-1\.5)\b",
+            r"\b(claude-(2|3|instant)|claude-(opus|sonnet)-4(-(0|1|5|2025))?|"
+            r"gpt-3\.5|gpt-4-turbo|o1-preview|gemini-1\.5)\b",
             re.IGNORECASE,
         ),
     ),
     (
         "migration_relative_phrasing",
-        "P5 · Diff-like phrasing ('no longer', 'now works differently') referencing a prompt the model never saw",
+        "P1 · Diff-like phrasing ('no longer', 'now works differently') referencing a prompt the model never saw",
         re.compile(r"\b(now works differently|no longer (needed|required|supported)|instead of the old)\b", re.IGNORECASE),
     ),
     (
         "blanket_approval",
-        "P2/P5 · Broad ask-first / approval phrase (narrow to specific irreversible/external actions)",
+        "P2 · Broad ask-first / approval phrase (narrow to specific irreversible/external actions)",
         re.compile(
             r"\b(ask (me |the user )?(first|before) any|"
             r"wait for (my |explicit )?(approval|confirmation) before (any|all))\b|"
@@ -308,7 +334,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "fake_limit_hint",
-        "P5/H3 · Stated time/token scarcity in prose (verify it reflects an actual enforced limit)",
+        "P1/H3 · Stated time/token scarcity in prose (verify it reflects an actual enforced limit)",
         re.compile(
             r"\b(you (only )?have [0-9]+ (seconds?|minutes?|tokens?)|"
             r"running (out of|low on) (time|context|tokens)|"
@@ -321,7 +347,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
 HARNESS_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     (
         "step_or_turn_cap",
-        "H6 · Hard-coded turn/step/iteration cap (measure on current target model; never delete blind)",
+        "H3 · Hard-coded turn/step/iteration cap (measure on current target model; never delete blind)",
         re.compile(r"\b(max_turns|max_steps|max_iterations|MAX_TURNS|MAX_STEPS|MAX_ROUNDS)\b"),
     ),
     (
@@ -382,9 +408,13 @@ def is_sensitive(rel_posix: str) -> bool:
     return False
 
 
-def detect_harness(rel_posix: str) -> str | None:
+def detect_harness(rel_posix: str, root_name: str = "") -> str | None:
     rel_norm = rel_posix.replace("\\", "/")
+    is_opencode_root = root_name.lower() in ("opencode", ".opencode")
     for harness, pattern in HARNESS_SURFACE_MATCHERS:
+        if harness == "generic-skills-prompts" and is_opencode_root:
+            if OPENCODE_DIRECT_DIR_RE.search(rel_norm):
+                return "opencode-pi"
         if pattern.search(rel_norm):
             return harness
     return None
@@ -480,10 +510,24 @@ def _iter_non_fenced_lines(lines: list[str]):
         yield lineno, line
 
 
+def _find_skill_root(root: Path, file_dir: Path) -> Path | None:
+    """Return the nearest ancestor directory (up to root) containing SKILL.md."""
+    cur = file_dir
+    while True:
+        skill_md = cur / "SKILL.md"
+        if skill_md.is_file() and not skill_md.is_symlink():
+            return cur
+        if cur == root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
 def check_stale_local_paths(root: Path, rel_file: str, lines: list[str], max_hits: int = 20) -> list[dict[str, str]]:
     """Static check for backtick local paths and Markdown relative links missing on disk."""
     stale: list[dict[str, str]] = []
     file_dir = (root / rel_file).parent
+    skill_root = _find_skill_root(root, file_dir)
     for lineno, line in _iter_non_fenced_lines(lines):
         seen_on_line: set[str] = set()
         candidates: list[tuple[str, bool]] = [
@@ -496,9 +540,11 @@ def check_stale_local_paths(root: Path, rel_file: str, lines: list[str], max_hit
             if not clean or clean in seen_on_line or is_sensitive(clean):
                 continue
             seen_on_line.add(clean)
-            cand_root = root / clean.rstrip("/")
-            cand_local = file_dir / clean.rstrip("/")
-            if not cand_root.exists() and not cand_local.exists():
+            target = clean.rstrip("/")
+            cand_root = root / target
+            cand_local = file_dir / target
+            cand_skill = (skill_root / target) if skill_root is not None else None
+            if not cand_root.exists() and not cand_local.exists() and (cand_skill is None or not cand_skill.exists()):
                 stale.append({"location": f"{rel_file}:{lineno}", "ref": clean})
                 if len(stale) >= max_hits:
                     return stale
@@ -757,9 +803,16 @@ def scan_repo(
     excluded_sensitive: list[str] = []
     skipped_symlinks: list[str] = []
     skipped_large_or_bin: list[str] = []
+    skipped_self_skill: list[str] = []
     stale_path_candidates: list[dict[str, str]] = []
     files_walked = 0
     truncated = False
+
+    is_harness_config_root = root.name.lower() in HARNESS_CONFIG_ROOT_NAMES
+    is_agent_skills_repo = not is_harness_config_root and (
+        root.name.lower() == "agent-skills"
+        or (root / "skills" / "unhobble-audit" / "scripts" / "prescan.py").is_file()
+    )
 
     prompt_findings: dict[str, dict[str, Any]] = {
         key: {"description": desc, "count": 0, "hits": []}
@@ -783,6 +836,12 @@ def scan_repo(
             if full_d.is_symlink():
                 skipped_symlinks.append(rel_d)
                 continue
+            if not is_agent_skills_repo and (
+                SELF_INSTALLED_SKILL_RE.search(rel_d)
+                or (is_harness_config_root and rel_d.lower() == "skills/unhobble-audit")
+            ):
+                skipped_self_skill.append(rel_d)
+                continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
 
@@ -801,7 +860,7 @@ def scan_repo(
                 excluded_sensitive.append(rel)
                 continue
 
-            harness_kind = detect_harness(rel)
+            harness_kind = detect_harness(rel, root_name=root.name)
             is_prompt = harness_kind is not None
             is_code = fpath.suffix.lower() in CODE_EXTS and (include_tests or not TEST_FILE_RE.search(rel))
 
@@ -909,8 +968,9 @@ def scan_repo(
             "sensitive_files_skipped": excluded_sensitive,
             "symlinks_skipped": skipped_symlinks,
             "large_or_binary_skipped": skipped_large_or_bin,
+            "self_skill_skipped": skipped_self_skill,
             "notice": (
-                "Sensitive files (.env, credentials, private keys, agent settings, MCP configs) "
+                "Sensitive files (.env, credentials, private keys, agent settings, OpenCode/provider configs, MCP configs) "
                 "and symbolic links were never opened or audited."
             ),
         },
@@ -933,6 +993,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- **Code surface**: {inv['code_files_count']} files",
         f"- **Security exclusion**: {report['exclusions']['notice']}",
     ]
+    if report["exclusions"].get("self_skill_skipped"):
+        skipped_list = ", ".join(f"`{p}`" for p in report["exclusions"]["self_skill_skipped"])
+        out.append(f"- **Self-skill skipped**: {skipped_list} (installed `unhobble-audit` copy)")
     if inv.get("truncated"):
         out.append(
             f"- **Scale guardrail**: Scan truncated at `--max-files {inv['max_files']}` "
