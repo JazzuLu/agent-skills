@@ -473,6 +473,214 @@ class PrescanTest(unittest.TestCase):
         self.assertEqual(self_data["exclusions"]["self_skill_skipped"], [])
         self.assertIn("skills/unhobble-audit/SKILL.md", {f["path"] for f in self_data["inventory"]["prompt_files"]})
 
+    def test_kv_cache_dynamic_system_mutation_and_partial_prefix_hook_coverage(self) -> None:
+        # Plugin with only `context` hook mutating `event.system` -> triggers both signal and check
+        (self.root / "plugins").mkdir()
+        (self.root / "plugins" / "partial.ts").write_text(
+            "export function setup(session: any) {\n"
+            "  session.hook('context', (event: any) => {\n"
+            "    event.system.push('dynamic rule');\n"
+            "  });\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # Python harness code mutating system_prompt += -> triggers dynamic_system_mutation
+        (self.root / "runner.py").write_text(
+            "system_prompt = 'base'\n"
+            "system_prompt += '\\nextra'\n",
+            encoding="utf-8",
+        )
+        # Complete plugin registering context + compaction + generate -> must NOT trigger partial_prefix_hook_coverage
+        (self.root / "plugins" / "complete.mjs").write_text(
+            "export function setup(session) {\n"
+            "  session.hook('context', (event) => { event.system.push('rule'); });\n"
+            "  session.hook('compaction', (event) => { event.system.push('rule'); });\n"
+            "  session.hook('generate', (event) => { event.system.push('rule'); });\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        res = self._run("--mode", "harness", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+
+        self.assertIn("dynamic_system_mutation", data["harness_signals"])
+        self.assertEqual(data["harness_signals"]["dynamic_system_mutation"]["count"], 5)
+
+        partial_checks = [
+            item for item in data["harness_specific_checks"]
+            if item["check"] == "partial_prefix_hook_coverage"
+        ]
+        self.assertEqual(len(partial_checks), 1)
+        self.assertEqual(partial_checks[0]["location"], "plugins/partial.ts")
+        self.assertIn("compaction", partial_checks[0]["detail"])
+        self.assertIn("generate", partial_checks[0]["detail"])
+
+        # Also verify missing only `generate` triggers the warning
+        (self.root / "plugins" / "partial.ts").write_text(
+            "export function setup(session: any) {\n"
+            "  session.hook(\"context\", (event: any) => { event.system.push('rule'); });\n"
+            "  session.hook(\"compaction\", (event: any) => { event.system.push('rule'); });\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res_half = self._run("--mode", "full", "--format", "json")
+        self.assertEqual(res_half.returncode, 0, res_half.stderr)
+        half_data = json.loads(res_half.stdout)
+        half_checks = [
+            item for item in half_data["harness_specific_checks"]
+            if item["check"] == "partial_prefix_hook_coverage"
+        ]
+        self.assertEqual(len(half_checks), 1)
+        self.assertIn("generate", half_checks[0]["detail"])
+        self.assertNotIn("`compaction`", half_checks[0]["detail"])
+
+    def test_nested_instruction_layers_check(self) -> None:
+        # Single-level CLAUDE.md (+ CLAUDE.local.md) + single-level GEMINI.md must NOT trigger
+        (self.root / "CLAUDE.md").write_text("# Root Claude\n", encoding="utf-8")
+        (self.root / "CLAUDE.local.md").write_text("# Local Claude\n", encoding="utf-8")
+        (self.root / "GEMINI.md").write_text("# Root Gemini\n", encoding="utf-8")
+
+        res_single = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res_single.returncode, 0, res_single.stderr)
+        single_data = json.loads(res_single.stdout)
+        self.assertNotIn(
+            "nested_instruction_layers",
+            [item["check"] for item in single_data["harness_specific_checks"]],
+        )
+
+        # Add deeper CLAUDE.md and nested AGENTS.md layers -> triggers for both families, sorted shallow -> deep
+        (self.root / "packages" / "api" / "v2").mkdir(parents=True)
+        (self.root / "packages" / "api" / "CLAUDE.md").write_text("# API Claude\n", encoding="utf-8")
+        (self.root / "packages" / "api" / "v2" / "CLAUDE.md").write_text("# V2 Claude\n", encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("# Root Agents\n", encoding="utf-8")
+        (self.root / "packages" / "AGENTS.md").write_text("# Packages Agents\n", encoding="utf-8")
+
+        res_nested = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res_nested.returncode, 0, res_nested.stderr)
+        nested_data = json.loads(res_nested.stdout)
+        nested_checks = [
+            item for item in nested_data["harness_specific_checks"]
+            if item["check"] == "nested_instruction_layers"
+        ]
+        self.assertEqual(len(nested_checks), 2)
+        by_harness = {item["harness"]: item for item in nested_checks}
+
+        claude_detail = by_harness["claude-code"]["detail"]
+        self.assertIn("`CLAUDE.md`", claude_detail)
+        self.assertLess(claude_detail.index("`CLAUDE.md`"), claude_detail.index("`packages/api/CLAUDE.md`"))
+        self.assertLess(
+            claude_detail.index("`packages/api/CLAUDE.md`"),
+            claude_detail.index("`packages/api/v2/CLAUDE.md`"),
+        )
+
+        agents_detail = by_harness["codex-agents"]["detail"]
+        self.assertLess(agents_detail.index("`AGENTS.md`"), agents_detail.index("`packages/AGENTS.md`"))
+
+    def test_nested_root_metadata_dir_normalization_and_mode_isolation(self) -> None:
+        # ./CLAUDE.md + ./.claude/CLAUDE.md alone belong to root metadata scope -> must NOT fire
+        (self.root / "CLAUDE.md").write_text("# Root Claude\n", encoding="utf-8")
+        (self.root / ".claude").mkdir()
+        (self.root / ".claude" / "CLAUDE.md").write_text("# Dot-Claude\n", encoding="utf-8")
+        # Also place a partial plugin file to verify mode isolation
+        (self.root / "plugins").mkdir()
+        (self.root / "plugins" / "partial.ts").write_text(
+            "export function setup(ctx: any) {\n"
+            "  ctx.session.hook('context', (e: any) => { e.system.push('x'); });\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        res_root_only = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res_root_only.returncode, 0, res_root_only.stderr)
+        root_only_checks = [
+            item["check"] for item in json.loads(res_root_only.stdout)["harness_specific_checks"]
+        ]
+        self.assertNotIn("nested_instruction_layers", root_only_checks)
+        # --mode prompt skips partial_prefix_hook_coverage
+        self.assertNotIn("partial_prefix_hook_coverage", root_only_checks)
+
+        # Adding packages/api/CLAUDE.md triggers nested_instruction_layers in prompt/full, NOT in harness mode
+        (self.root / "packages" / "api").mkdir(parents=True)
+        (self.root / "packages" / "api" / "CLAUDE.md").write_text("# API Claude\n", encoding="utf-8")
+
+        res_prompt = self._run("--mode", "prompt", "--format", "json")
+        self.assertEqual(res_prompt.returncode, 0, res_prompt.stderr)
+        prompt_checks = [
+            item for item in json.loads(res_prompt.stdout)["harness_specific_checks"]
+            if item["check"] == "nested_instruction_layers"
+        ]
+        self.assertEqual(len(prompt_checks), 1)
+        self.assertIn("`.claude/CLAUDE.md`", prompt_checks[0]["detail"])
+        self.assertIn("`packages/api/CLAUDE.md`", prompt_checks[0]["detail"])
+
+        res_harness = self._run("--mode", "harness", "--format", "json")
+        self.assertEqual(res_harness.returncode, 0, res_harness.stderr)
+        harness_check_names = [
+            item["check"] for item in json.loads(res_harness.stdout)["harness_specific_checks"]
+        ]
+        self.assertNotIn("nested_instruction_layers", harness_check_names)
+        self.assertIn("partial_prefix_hook_coverage", harness_check_names)
+
+    def test_partial_prefix_hook_coverage_hardening_comments_readonly_and_arrays(self) -> None:
+        (self.root / "plugins").mkdir()
+        # 1. Read-only event.system.length / .some() must NOT trigger
+        (self.root / "plugins" / "readonly.ts").write_text(
+            "export function setup(ctx: any) {\n"
+            "  ctx.session.hook('context', (event: any) => {\n"
+            "    if (event.system.length > 0 && event.system.some((s: string) => s.includes('x'))) return;\n"
+            "  });\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 2. Array-loop with all 3 hooks must NOT trigger (and URL string with // must stay intact)
+        (self.root / "plugins" / "array_complete.ts").write_text(
+            "const DOCS = 'https://example.com/docs';\n"
+            "export function setup(ctx: any) {\n"
+            "  for (const name of ['context', 'compaction', 'generate']) {\n"
+            "    ctx.session.hook(name, (event: any) => { event.system.push(DOCS); });\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 3. Array-loop missing `generate` MUST trigger
+        (self.root / "plugins" / "array_missing_generate.ts").write_text(
+            "export function setup(ctx: any) {\n"
+            "  for (const name of ['context', 'compaction']) {\n"
+            "    ctx.session.hook(name, (event: any) => { event.system.unshift('prefix'); });\n"
+            "  }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        # 4. Commented-out compaction/generate hooks MUST still trigger
+        (self.root / "plugins" / "commented_out.js").write_text(
+            "export function setup(ctx) {\n"
+            "  ctx.session.hook('context', (event) => { event.system = [...event.system, 'x']; });\n"
+            "  // ctx.session.hook('compaction', (event) => { event.system.push('x'); });\n"
+            "  /* ctx.session.hook('generate', (event) => { event.system.push('x'); }); */\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        res = self._run("--mode", "harness", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        partial_checks = {
+            item["location"]: item
+            for item in data["harness_specific_checks"]
+            if item["check"] == "partial_prefix_hook_coverage"
+        }
+
+        self.assertNotIn("plugins/readonly.ts", partial_checks)
+        self.assertNotIn("plugins/array_complete.ts", partial_checks)
+        self.assertIn("plugins/array_missing_generate.ts", partial_checks)
+        self.assertIn("generate", partial_checks["plugins/array_missing_generate.ts"]["detail"])
+        self.assertNotIn("`compaction`", partial_checks["plugins/array_missing_generate.ts"]["detail"])
+
+        self.assertIn("plugins/commented_out.js", partial_checks)
+        self.assertIn("compaction", partial_checks["plugins/commented_out.js"]["detail"])
+        self.assertIn("generate", partial_checks["plugins/commented_out.js"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

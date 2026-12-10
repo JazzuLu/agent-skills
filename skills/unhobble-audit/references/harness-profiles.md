@@ -13,6 +13,11 @@ When `prescan.py` flags `cross_harness_instruction_drift` (two or more root inst
    - Keep shared repo invariants in one primary file (commonly `AGENTS.md` or `CLAUDE.md`), and either symlink/import (`@AGENTS.md` in `CLAUDE.md`) or keep sibling files as thin harness-specific deltas rather than copy-pasted 200-line duplicates.
    - Exception: if two harnesses intentionally target different model tiers (e.g., `CLAUDE.md` for a frontier orchestrator vs a `small-worker` scene), keep them separate and grade each against its actual tier.
 
+When `prescan.py` flags **`nested_instruction_layers`** (the same canonical family — `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md` — appearing across 2 or more distinct directories, listed root → deeper dirs):
+
+1. **Audit parent-to-child inheritance.** Verify that deeper directory files only add subtree-local invariants (build/test commands, module boundaries) rather than silently contradicting or weakening parent safety, approval, or workflow rules.
+2. **Eliminate copy-paste drift.** Remove duplicated root instructions from nested layers so rules are maintained in one place.
+
 ---
 
 ## 2. Claude Code (`claude-code`)
@@ -28,6 +33,7 @@ When `prescan.py` flags `cross_harness_instruction_drift` (two or more root inst
   - **Broken `@import` chains** (`claude_missing_import`): verify every relative `@...` reference exists on disk.
   - **Unscoped `.claude/rules/*.md` bloat** (`claude_unscoped_large_rule`): large rules without `paths:` ride in every turn's context. Add `paths:` globs for domain/filetype rules, or move procedural workflows to `.claude/skills/*/SKILL.md`.
   - **`CLAUDE.local.md` vs `CLAUDE.md` conflicts**: flag overrides that contradict shared repo safety/test rules.
+  - **Nested `CLAUDE.md` layers** (`nested_instruction_layers`): verify subdirectory `CLAUDE.md` files do not silently contradict or weaken root safety/approval rules.
   - **Offload mechanical rules from prose to Hooks**: rules like "always run prettier after editing", "never edit generated files", or "block `rm -rf`" are far more reliable as `.claude/settings.json` hooks (`PreToolUse`, `PostToolUse`, `Stop`) than prose shouting. (Remember: never read secret keys if inspecting settings; recommend hooks in the report without reading credential files.)
   - **Synergy with built-in `/doctor` & `prompt-audit`**: `unhobble-audit` complements Claude Code's built-in checks by adding 0-token pre-scanning, Hard Keep List protection, cross-harness drift checks, and `small-worker` tier calibration.
 
@@ -40,7 +46,7 @@ When `prescan.py` flags `cross_harness_instruction_drift` (two or more root inst
   - `AGENTS.override.md` overrides `AGENTS.md` in the same directory; `.agents/skills/*/SKILL.md` and `.codex/skills/*/SKILL.md` are lazy-loaded by frontmatter `description`.
 - **Harness-Specific Audit Rules**:
   - **Override shadowing** (`codex_override_coexistence`): when `AGENTS.md` and `AGENTS.override.md` sit in the same directory, verify the override is intentional and hasn't silently stale-shadowed updated repo rules.
-  - **Nested `AGENTS.md` duplication**: subdir `AGENTS.md` files often copy-paste root build/git rules instead of stating only subtree-local invariants.
+  - **Nested `AGENTS.md` duplication** (`nested_instruction_layers`): subdir `AGENTS.md` files often copy-paste root build/git rules instead of stating only subtree-local invariants, or silently weaken parent safety/approval rules.
   - **Keep sandbox & verification rails clean**: Codex relies on explicit test/build verification commands and sandbox boundaries; keep concrete command recipes and approval boundaries intact while offloading repeatable multi-step runbooks into `.agents/skills/`.
 
 ---
@@ -52,6 +58,7 @@ When `prescan.py` flags `cross_harness_instruction_drift` (two or more root inst
   - `.gemini/skills/*/SKILL.md` and `.agents/skills/*/SKILL.md` are lazy-loaded; `.gemini/commands/` defines custom commands.
 - **Harness-Specific Audit Rules**:
   - **Always-loaded procedural bloat**: large step-by-step workflows sitting in `GEMINI.md` or `.gemini/rules/` should move into lazy-loaded `.gemini/skills/` or `.agents/skills/`.
+  - **Nested `GEMINI.md` layers** (`nested_instruction_layers`): verify subdirectory `GEMINI.md` files do not silently contradict or weaken root safety, approval, or workflow rules.
   - **Subagent delegation calibration**: check for standing mandates ("always spawn a subagent for every read/search") that force cold-start subagent hops on 1–2 file lookups when direct reads are faster and cheaper.
 
 ---

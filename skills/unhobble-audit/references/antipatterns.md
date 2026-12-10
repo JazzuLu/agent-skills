@@ -41,7 +41,7 @@ Applies across `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `.w
 | Pattern | Why it hurts | Safe action |
 | --- | --- | --- |
 | **Stale local paths, flags, or commands** | Rot silently as code ships; sends agents hunting dead files. | Statically verify relative paths/scripts (never execute them); `rewrite` or `remove` contradicted claims. |
-| **Cross-file contradictions** (e.g., root `AGENTS.md` / `CLAUDE.md` vs a `SKILL.md` or nested rule giving opposite procedures) | Loaded together, models settle unpredictably (often picking the more cautious rule); loaded separately, behavior flips. | Quote both locations. Use git history to see which is newer; **always `flag` (never auto-edit) if changing a prohibition, deletion, approval gate, or safety rule.** |
+| **Cross-file contradictions & nested layers** (e.g., root `AGENTS.md` / `CLAUDE.md` vs a `SKILL.md`, or `nested_instruction_layers` across root + subdirs) | Loaded together, models settle unpredictably (often picking the more cautious rule) or deeper layers silently weaken parent rules; loaded separately, behavior flips. | Quote both locations (sorted root → deeper dirs). Use git history to see which is newer; **always `flag` (never auto-edit) if changing a prohibition, deletion, approval gate, or safety rule.** |
 | **Blanket approval rules** (`ask before any change`, `confirm every edit`) | Stops routine reversible work or trains users to blindly click yes. | Narrow to **named irreversible/external/shared actions** with reasons; enforce hard gates in code/hooks rather than prose alone. |
 | **Recency-trap rules & trigger enumeration** | One session's pothole becomes a permanent tax; bloated query-example lists ride in every turn's context. | Keep rules that prevent recurring failures; describe skill triggers by generalized **intent categories**. |
 
@@ -59,7 +59,7 @@ Applies across `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.cursor/rules/*.mdc`, `.w
 - **LLM executing a deterministic plan**: routing, sorting, filtering, counting, or formatting whose inputs fully determine outputs → move back to plain code/scripts (0 tokens).
 - **Redundant specialist sub-agents**: two agent definitions sharing tools and prompts, differing only in a filter/parameter → fold into one agent taking that parameter.
 - **Cache-hostile prefix ordering**: dynamic timestamps, UUIDs, or per-user data placed above stable instructions → move dynamic content to the end or user turn.
-- **No token / cost accounting**: without visibility into uncached input, cache hits, output tokens, and cost per completed task, cleanup cannot be verified → recommend adding logging first.
+- **No token / cache / cost accounting**: without visibility into uncached input, `cache_creation`, `cache_read` ratio (`cache_read / (input + cache_creation + cache_read)`), TTFT, output tokens, and cost per completed task across multi-turn runs, cleanup cannot be verified → recommend adding logging first and enforcing the **Prompt Cache Hit Rate Regression Check** (run ≥ 2–3 consecutive turns in the same session before/after changes; revert immediately if turn 2+ cache hit rate drops or triggers cold re-prefill).
 
 ---
 
@@ -97,7 +97,7 @@ Re-evaluate at every model upgrade instead of deleting wholesale:
 
 ### Group H4 — Model-Independent Harness Bugs
 
-- **KV-cache invalidators**: dynamic system prompt prefixes, unstable tool ordering, mid-session model switching or history splicing.
+- **KV-cache invalidators**: dynamic system prompt prefixes (`dynamic_system_mutation`, e.g., `event.system.push` / `system_prompt +=`), partial plugin prefix hooks (`partial_prefix_hook_coverage`: mutating `event.system` in `session.hook("context")` without matching `"compaction"` and `"generate"` hooks, causing prefix divergence and cold re-prefills), unstable tool ordering, mid-session model switching, or history splicing. Verify every prefix/hook change with the **Prompt Cache Hit Rate Regression Check** (≥ 2–3 consecutive turns in the same session, tracking `cache_read / (input + cache_creation + cache_read)` and TTFT; revert immediately on turn 2+ drops).
 - **Silent truncation or fake-success errors**: truncated tool outputs without a marker, caught exceptions returning normal text, or empty search results with no explicit empty indicator.
 - **Per-line formatting bloat**: repeating full absolute paths or ANSI color codes on every line of large tool outputs.
 - **Non-idempotent session-start / resume hooks**: appending to notes (`>>`, `appendFile`) or creating branches/issues on every resume/compaction without checking existence.

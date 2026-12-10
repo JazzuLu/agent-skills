@@ -230,6 +230,37 @@ AIDER_SECRET_LINE_RE = re.compile(r"\b(api[-_]?key|token|secret|password|auth)\b
 CLAUDE_IMPORT_RE = re.compile(r"(?:^|[\s`])@([A-Za-z0-9._~/-]+)")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
+PLUGIN_HOOK_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+JS_STRING_OR_COMMENT_RE = re.compile(
+    r"""
+    "(?:\\.|[^"\\\n])*"
+    | '(?:\\.|[^'\\\n])*'
+    | `(?:\\.|[^`\\])*`
+    | /\*[\s\S]*?\*/
+    | //[^\n]*
+    """,
+    re.VERBOSE,
+)
+PLUGIN_CONTEXT_HOOK_RE = re.compile(r"""\bsession\.hook\(\s*['"`]context['"`]""")
+PLUGIN_COMPACTION_HOOK_RE = re.compile(r"""\bsession\.hook\(\s*['"`]compaction['"`]""")
+PLUGIN_GENERATE_HOOK_RE = re.compile(r"""\bsession\.hook\(\s*['"`]generate['"`]""")
+PLUGIN_VAR_HOOK_RE = re.compile(r"""\bsession\.hook\(\s*[A-Za-z_$][A-Za-z0-9_$]*\s*[,)]""")
+PLUGIN_HOOK_ARRAY_RE = re.compile(r"""\[([^\[\]]*['"`]context['"`][^\[\]]*)\]""")
+PLUGIN_SYSTEM_MUTATION_RE = re.compile(
+    r"""\b(?:event\.|input\.)?system\.(?:push|unshift|splice)\s*\(|\b(?:event|input)\.system\s*=(?!=)|\bsystem_prompt\s*\+=|\bSYSTEM_PROMPT\s*\+="""
+)
+
+NESTED_INSTRUCTION_FAMILIES: dict[str, tuple[str, str]] = {
+    "claude.md": ("CLAUDE.md", "claude-code"),
+    "agents.md": ("AGENTS.md", "codex-agents"),
+    "gemini.md": ("GEMINI.md", "antigravity-gemini"),
+}
+NESTED_ROOT_METADATA_DIRS: dict[str, set[str]] = {
+    "claude.md": {".claude"},
+    "agents.md": {".agents", ".codex"},
+    "gemini.md": {".gemini"},
+}
+
 ROOT_INSTRUCTION_FILES: dict[str, str] = {
     "CLAUDE.md": "claude-code",
     "AGENTS.md": "codex-agents",
@@ -389,6 +420,11 @@ HARNESS_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
         "non_idempotent_append",
         "H4 · Append-mode file write in harness/hook code (verify safe on session resume/compaction)",
         re.compile(r"(open\([^)]*[\"']a[\"']|appendFile|>>\s)"),
+    ),
+    (
+        "dynamic_system_mutation",
+        "H4 · Dynamic or mid-session system prompt mutation (e.g. event.system.push / system_prompt +=) can invalidate prompt KV cache",
+        re.compile(r"(?:\bevent\.system\.push\(|\bsystem\.push\(|\bsystem_prompt\s*\+=|\bSYSTEM_PROMPT\s*\+=)"),
     ),
 ]
 
@@ -599,190 +635,281 @@ def _check_aider_conf(root: Path, rel_file: str, lines: list[str]) -> list[dict[
     return checks
 
 
+def _strip_js_comments(text: str) -> str:
+    """Strip JS/TS // and /* */ comments while preserving string/template literals."""
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        if tok.startswith(("'", '"', "`")):
+            return tok
+        return " "
+
+    return JS_STRING_OR_COMMENT_RE.sub(_repl, text)
+
+
+def _analyze_plugin_hook_coverage(text: str) -> list[str]:
+    """Return missing ('compaction'/'generate') hooks if a plugin mutates system in a context hook."""
+    stripped = _strip_js_comments(text)
+    if not PLUGIN_SYSTEM_MUTATION_RE.search(stripped):
+        return []
+
+    registered_hooks: set[str] = set()
+    if PLUGIN_CONTEXT_HOOK_RE.search(stripped):
+        registered_hooks.add("context")
+    if PLUGIN_COMPACTION_HOOK_RE.search(stripped):
+        registered_hooks.add("compaction")
+    if PLUGIN_GENERATE_HOOK_RE.search(stripped):
+        registered_hooks.add("generate")
+
+    if PLUGIN_VAR_HOOK_RE.search(stripped):
+        for match in PLUGIN_HOOK_ARRAY_RE.finditer(stripped):
+            for name in re.findall(r"""['"`]([A-Za-z0-9_-]+)['"`]""", match.group(1)):
+                registered_hooks.add(name)
+
+    if "context" not in registered_hooks:
+        return []
+    return [hook for hook in ("compaction", "generate") if hook not in registered_hooks]
+
+
 def run_harness_specific_checks(
     root: Path,
     prompt_records: list[dict[str, Any]],
+    code_records: list[dict[str, Any]] | None = None,
+    mode: str = "full",
 ) -> list[dict[str, str]]:
     """Deterministic per-harness checks (0-token) using parsed file metadata and structure."""
     checks: list[dict[str, str]] = []
     paths_set = {rec["path"] for rec in prompt_records}
 
-    # Cursor checks
-    cursor_rules_files = [
-        rec for rec in prompt_records if re.match(r"(^|/)\.cursor/rules/.*\.(mdc|md)$", rec["path"], re.I)
-    ]
-    if ".cursorrules" in paths_set and cursor_rules_files:
-        checks.append(
-            {
-                "check": "cursor_legacy_coexistence",
-                "harness": "cursor",
-                "severity": "medium",
-                "location": ".cursorrules",
-                "detail": "Deprecated `.cursorrules` coexists with `.cursor/rules/`; migrate rules into `.cursor/rules/*.mdc` and retire `.cursorrules`.",
-            }
-        )
-    for rec in cursor_rules_files:
-        meta = rec["meta"]
-        if meta.get("alwaysapply", "").lower() == "true":
+    if mode in ("prompt", "full"):
+        # Cursor checks
+        cursor_rules_files = [
+            rec for rec in prompt_records if re.match(r"(^|/)\.cursor/rules/.*\.(mdc|md)$", rec["path"], re.I)
+        ]
+        if ".cursorrules" in paths_set and cursor_rules_files:
             checks.append(
                 {
-                    "check": "cursor_always_apply",
+                    "check": "cursor_legacy_coexistence",
                     "harness": "cursor",
                     "severity": "medium",
-                    "location": rec["path"],
-                    "detail": "Cursor rule sets `alwaysApply: true` (loaded every turn); scope with `globs:` or `description:` unless truly repo-wide.",
+                    "location": ".cursorrules",
+                    "detail": "Deprecated `.cursorrules` coexists with `.cursor/rules/`; migrate rules into `.cursor/rules/*.mdc` and retire `.cursorrules`.",
                 }
             )
-
-    # Windsurf checks
-    windsurf_rules_files = [
-        rec for rec in prompt_records if re.match(r"(^|/)\.windsurf/rules/.*\.md$", rec["path"], re.I)
-    ]
-    if ".windsurfrules" in paths_set and windsurf_rules_files:
-        checks.append(
-            {
-                "check": "windsurf_legacy_coexistence",
-                "harness": "windsurf",
-                "severity": "medium",
-                "location": ".windsurfrules",
-                "detail": "Deprecated `.windsurfrules` coexists with `.windsurf/rules/`; consolidate into `.windsurf/rules/*.md`.",
-            }
-        )
-    for rec in windsurf_rules_files:
-        meta = rec["meta"]
-        trigger = meta.get("trigger", "").lower()
-        activation = meta.get("activation", "").lower()
-        always_on = meta.get("always_on", "").lower() == "true" or meta.get("alwayson", "").lower() == "true"
-        top_preview = "\n".join(rec["lines"][:8]).lower()
-        if trigger == "always_on" or activation == "always_on" or always_on or "trigger: always on" in top_preview:
-            checks.append(
-                {
-                    "check": "windsurf_always_on",
-                    "harness": "windsurf",
-                    "severity": "medium",
-                    "location": rec["path"],
-                    "detail": "Windsurf rule uses `Always On` activation; switch path/task-specific rules to `Glob` or `Model Decision`.",
-                }
-            )
-
-    # Copilot checks
-    copilot_scoped = [
-        rec for rec in prompt_records if re.match(r"(^|/)\.github/instructions/.*\.instructions\.md$", rec["path"], re.I)
-    ]
-    for rec in prompt_records:
-        if rec["path"].lower() == ".github/copilot-instructions.md":
-            if rec["lines_count"] > 150 and not copilot_scoped:
+        for rec in cursor_rules_files:
+            meta = rec["meta"]
+            if meta.get("alwaysapply", "").lower() == "true":
                 checks.append(
                     {
-                        "check": "copilot_oversized_global",
+                        "check": "cursor_always_apply",
+                        "harness": "cursor",
+                        "severity": "medium",
+                        "location": rec["path"],
+                        "detail": "Cursor rule sets `alwaysApply: true` (loaded every turn); scope with `globs:` or `description:` unless truly repo-wide.",
+                    }
+                )
+
+        # Windsurf checks
+        windsurf_rules_files = [
+            rec for rec in prompt_records if re.match(r"(^|/)\.windsurf/rules/.*\.md$", rec["path"], re.I)
+        ]
+        if ".windsurfrules" in paths_set and windsurf_rules_files:
+            checks.append(
+                {
+                    "check": "windsurf_legacy_coexistence",
+                    "harness": "windsurf",
+                    "severity": "medium",
+                    "location": ".windsurfrules",
+                    "detail": "Deprecated `.windsurfrules` coexists with `.windsurf/rules/`; consolidate into `.windsurf/rules/*.md`.",
+                }
+            )
+        for rec in windsurf_rules_files:
+            meta = rec["meta"]
+            trigger = meta.get("trigger", "").lower()
+            activation = meta.get("activation", "").lower()
+            always_on = meta.get("always_on", "").lower() == "true" or meta.get("alwayson", "").lower() == "true"
+            top_preview = "\n".join(rec["lines"][:8]).lower()
+            if trigger == "always_on" or activation == "always_on" or always_on or "trigger: always on" in top_preview:
+                checks.append(
+                    {
+                        "check": "windsurf_always_on",
+                        "harness": "windsurf",
+                        "severity": "medium",
+                        "location": rec["path"],
+                        "detail": "Windsurf rule uses `Always On` activation; switch path/task-specific rules to `Glob` or `Model Decision`.",
+                    }
+                )
+
+        # Copilot checks
+        copilot_scoped = [
+            rec for rec in prompt_records if re.match(r"(^|/)\.github/instructions/.*\.instructions\.md$", rec["path"], re.I)
+        ]
+        for rec in prompt_records:
+            if rec["path"].lower() == ".github/copilot-instructions.md":
+                if rec["lines_count"] > 150 and not copilot_scoped:
+                    checks.append(
+                        {
+                            "check": "copilot_oversized_global",
+                            "harness": "copilot",
+                            "severity": "medium",
+                            "location": rec["path"],
+                            "detail": (
+                                f"`.github/copilot-instructions.md` is {rec['lines_count']} lines with no scoped "
+                                "`.github/instructions/*.instructions.md`; split language/path rules using `applyTo:`."
+                            ),
+                        }
+                    )
+        for rec in copilot_scoped:
+            if "applyto" not in rec["meta"]:
+                checks.append(
+                    {
+                        "check": "copilot_missing_apply_to",
                         "harness": "copilot",
                         "severity": "medium",
                         "location": rec["path"],
-                        "detail": (
-                            f"`.github/copilot-instructions.md` is {rec['lines_count']} lines with no scoped "
-                            "`.github/instructions/*.instructions.md`; split language/path rules using `applyTo:`."
-                        ),
+                        "detail": "Copilot `.instructions.md` file is missing `applyTo:` glob in YAML frontmatter.",
                     }
                 )
-    for rec in copilot_scoped:
-        if "applyto" not in rec["meta"]:
-            checks.append(
-                {
-                    "check": "copilot_missing_apply_to",
-                    "harness": "copilot",
-                    "severity": "medium",
-                    "location": rec["path"],
-                    "detail": "Copilot `.instructions.md` file is missing `applyTo:` glob in YAML frontmatter.",
-                }
-            )
 
-    # Claude Code checks
-    for rec in prompt_records:
-        rel = rec["path"]
-        if re.match(r"(^|/)CLAUDE(\.local)?\.md$", rel, re.I):
-            file_dir = (root / rel).parent
-            for lineno, line in _iter_non_fenced_lines(rec["lines"]):
-                for m in CLAUDE_IMPORT_RE.finditer(line):
-                    raw_imp = m.group(1).rstrip(".,;:)`\"'")
-                    if raw_imp.startswith(("~", "/")):
-                        continue
-                    if not (raw_imp.startswith("./") or KNOWN_LOCAL_EXT_RE.search(raw_imp)):
-                        continue
-                    clean_imp = _clean_candidate_ref(raw_imp, require_path_shape=True)
-                    if not clean_imp:
-                        continue
-                    if not (root / clean_imp).exists() and not (file_dir / clean_imp).exists():
-                        checks.append(
-                            {
-                                "check": "claude_missing_import",
-                                "harness": "claude-code",
-                                "severity": "high",
-                                "location": f"{rel}:{lineno}",
-                                "detail": f"Claude Code `@import` target `{raw_imp}` was not found on disk.",
-                            }
-                        )
-        elif re.match(r"(^|/)\.claude/rules/.*\.md$", rel, re.I):
-            if rec["lines_count"] > 60 and "paths" not in rec["meta"]:
+        # Claude Code checks
+        for rec in prompt_records:
+            rel = rec["path"]
+            if re.match(r"(^|/)CLAUDE(\.local)?\.md$", rel, re.I):
+                file_dir = (root / rel).parent
+                for lineno, line in _iter_non_fenced_lines(rec["lines"]):
+                    for m in CLAUDE_IMPORT_RE.finditer(line):
+                        raw_imp = m.group(1).rstrip(".,;:)`\"'")
+                        if raw_imp.startswith(("~", "/")):
+                            continue
+                        if not (raw_imp.startswith("./") or KNOWN_LOCAL_EXT_RE.search(raw_imp)):
+                            continue
+                        clean_imp = _clean_candidate_ref(raw_imp, require_path_shape=True)
+                        if not clean_imp:
+                            continue
+                        if not (root / clean_imp).exists() and not (file_dir / clean_imp).exists():
+                            checks.append(
+                                {
+                                    "check": "claude_missing_import",
+                                    "harness": "claude-code",
+                                    "severity": "high",
+                                    "location": f"{rel}:{lineno}",
+                                    "detail": f"Claude Code `@import` target `{raw_imp}` was not found on disk.",
+                                }
+                            )
+            elif re.match(r"(^|/)\.claude/rules/.*\.md$", rel, re.I):
+                if rec["lines_count"] > 60 and "paths" not in rec["meta"]:
+                    checks.append(
+                        {
+                            "check": "claude_unscoped_large_rule",
+                            "harness": "claude-code",
+                            "severity": "medium",
+                            "location": rel,
+                            "detail": (
+                                f"Large `.claude/rules/` file ({rec['lines_count']} lines) has no `paths:` frontmatter "
+                                "and loads every session; add `paths:` globs or move to `.claude/skills/`."
+                            ),
+                        }
+                    )
+
+        # Codex override coexistence in the same directory
+        agents_dirs: dict[str, set[str]] = {}
+        for rec in prompt_records:
+            fname = rec["path"].rsplit("/", 1)[-1]
+            parent = rec["path"].rsplit("/", 1)[0] if "/" in rec["path"] else "."
+            if fname in ("AGENTS.md", "AGENTS.override.md"):
+                agents_dirs.setdefault(parent, set()).add(fname)
+        for parent, names in sorted(agents_dirs.items()):
+            if {"AGENTS.md", "AGENTS.override.md"}.issubset(names):
+                loc = f"{parent}/AGENTS.override.md" if parent != "." else "AGENTS.override.md"
                 checks.append(
                     {
-                        "check": "claude_unscoped_large_rule",
-                        "harness": "claude-code",
+                        "check": "codex_override_coexistence",
+                        "harness": "codex-agents",
+                        "severity": "info",
+                        "location": loc,
+                        "detail": "`AGENTS.override.md` coexists with `AGENTS.md` in the same directory; verify override intent and avoid stale shadowing.",
+                    }
+                )
+
+        # Nested multi-directory instruction layers (CLAUDE.md / AGENTS.md / GEMINI.md)
+        family_entries: dict[str, list[tuple[int, str, str]]] = {}
+        for rec in prompt_records:
+            rel = rec["path"]
+            fname_lower = rel.rsplit("/", 1)[-1].lower()
+            if fname_lower in NESTED_INSTRUCTION_FAMILIES:
+                raw_parent = rel.rsplit("/", 1)[0] if "/" in rel else "."
+                norm_parent = (
+                    "." if raw_parent.lower() in NESTED_ROOT_METADATA_DIRS.get(fname_lower, set()) else raw_parent
+                )
+                depth = 0 if "/" not in rel else rel.count("/")
+                family_entries.setdefault(fname_lower, []).append((depth, rel, norm_parent))
+        for fname_lower in ("claude.md", "agents.md", "gemini.md"):
+            entries = family_entries.get(fname_lower, [])
+            distinct_dirs = {parent for _, _, parent in entries}
+            if len(distinct_dirs) >= 2:
+                canonical_name, harness_name = NESTED_INSTRUCTION_FAMILIES[fname_lower]
+                sorted_entries = sorted(entries, key=lambda item: (item[0], item[1].lower()))
+                ordered_paths = [path for _, path, _ in sorted_entries]
+                paths_list = ", ".join(f"`{p}`" for p in ordered_paths)
+                checks.append(
+                    {
+                        "check": "nested_instruction_layers",
+                        "harness": harness_name,
                         "severity": "medium",
-                        "location": rel,
+                        "location": ordered_paths[0],
                         "detail": (
-                            f"Large `.claude/rules/` file ({rec['lines_count']} lines) has no `paths:` frontmatter "
-                            "and loads every session; add `paths:` globs or move to `.claude/skills/`."
+                            f"Nested `{canonical_name}` layers span {len(distinct_dirs)} directories ({paths_list}); "
+                            "verify in Step 3 that deeper layers do not silently contradict or weaken parent safety, "
+                            "approval, or workflow rules."
                         ),
                     }
                 )
 
-    # Codex override coexistence in the same directory
-    agents_dirs: dict[str, set[str]] = {}
-    for rec in prompt_records:
-        fname = rec["path"].rsplit("/", 1)[-1]
-        parent = rec["path"].rsplit("/", 1)[0] if "/" in rec["path"] else "."
-        if fname in ("AGENTS.md", "AGENTS.override.md"):
-            agents_dirs.setdefault(parent, set()).add(fname)
-    for parent, names in sorted(agents_dirs.items()):
-        if {"AGENTS.md", "AGENTS.override.md"}.issubset(names):
-            loc = f"{parent}/AGENTS.override.md" if parent != "." else "AGENTS.override.md"
+        # Aider .aider.conf.yml read: checks
+        for rec in prompt_records:
+            if rec["path"].lower().endswith(".aider.conf.yml"):
+                checks.extend(_check_aider_conf(root, rec["path"], rec["lines"]))
+
+        # Cross-harness root instruction drift
+        root_hits: list[tuple[str, str]] = []
+        for rec in prompt_records:
+            rel_norm = rec["path"]
+            for root_path, harness_name in ROOT_INSTRUCTION_FILES.items():
+                if rel_norm.lower() == root_path.lower():
+                    root_hits.append((rel_norm, harness_name))
+        distinct_harnesses = {h for _, h in root_hits}
+        if len(distinct_harnesses) >= 2:
+            files_list = ", ".join(f"`{p}`" for p, _ in sorted(root_hits))
             checks.append(
                 {
-                    "check": "codex_override_coexistence",
-                    "harness": "codex-agents",
-                    "severity": "info",
-                    "location": loc,
-                    "detail": "`AGENTS.override.md` coexists with `AGENTS.md` in the same directory; verify override intent and avoid stale shadowing.",
+                    "check": "cross_harness_instruction_drift",
+                    "harness": "multi-harness",
+                    "severity": "medium",
+                    "location": root_hits[0][0],
+                    "detail": (
+                        f"Multiple root instruction files coexist ({files_list}); audit for cross-harness drift and consider "
+                        "a single source of truth with symlinks or thin pointers."
+                    ),
                 }
             )
 
-    # Aider .aider.conf.yml read: checks
-    for rec in prompt_records:
-        if rec["path"].lower().endswith(".aider.conf.yml"):
-            checks.extend(_check_aider_conf(root, rec["path"], rec["lines"]))
-
-    # Cross-harness root instruction drift
-    root_hits: list[tuple[str, str]] = []
-    for rec in prompt_records:
-        rel_norm = rec["path"]
-        for root_path, harness_name in ROOT_INSTRUCTION_FILES.items():
-            if rel_norm.lower() == root_path.lower():
-                root_hits.append((rel_norm, harness_name))
-    distinct_harnesses = {h for _, h in root_hits}
-    if len(distinct_harnesses) >= 2:
-        files_list = ", ".join(f"`{p}`" for p, _ in sorted(root_hits))
-        checks.append(
-            {
-                "check": "cross_harness_instruction_drift",
-                "harness": "multi-harness",
-                "severity": "medium",
-                "location": root_hits[0][0],
-                "detail": (
-                    f"Multiple root instruction files coexist ({files_list}); audit for cross-harness drift and consider "
-                    "a single source of truth with symlinks or thin pointers."
-                ),
-            }
-        )
+    if mode in ("harness", "full") and code_records:
+        for rec in code_records:
+            missing = rec.get("missing_hooks") or []
+            if missing:
+                missing_str = " and ".join(f"`{name}`" for name in missing)
+                checks.append(
+                    {
+                        "check": "partial_prefix_hook_coverage",
+                        "harness": "harness-hooks",
+                        "severity": "high",
+                        "location": rec["path"],
+                        "detail": (
+                            f"Plugin mutates `event.system` / `system.push` inside `session.hook('context')` "
+                            f"without registering {missing_str}; skipping compaction/generate hooks diverges the "
+                            "cached prefix and causes cold re-prefills."
+                        ),
+                    }
+                )
 
     return checks
 
@@ -800,6 +927,7 @@ def scan_repo(
     prompt_records: list[dict[str, Any]] = []
     harnesses_detected: set[str] = set()
     code_files: list[str] = []
+    code_records: list[dict[str, Any]] = []
     excluded_sensitive: list[str] = []
     skipped_symlinks: list[str] = []
     skipped_large_or_bin: list[str] = []
@@ -933,6 +1061,15 @@ def scan_repo(
                                 )
 
             if is_code and mode in ("harness", "full"):
+                if fpath.suffix.lower() in PLUGIN_HOOK_EXTS:
+                    missing_hooks = _analyze_plugin_hook_coverage(text)
+                    if missing_hooks:
+                        code_records.append(
+                            {
+                                "path": rel,
+                                "missing_hooks": missing_hooks,
+                            }
+                        )
                 for lineno, line in enumerate(lines, start=1):
                     for key, _, regex in HARNESS_SIGNALS:
                         matches = list(regex.finditer(line))
@@ -947,8 +1084,11 @@ def scan_repo(
                                     }
                                 )
 
-    harness_specific_checks = (
-        run_harness_specific_checks(root, prompt_records) if mode in ("prompt", "full") else []
+    harness_specific_checks = run_harness_specific_checks(
+        root,
+        prompt_records,
+        code_records=code_records,
+        mode=mode,
     )
     total_prompt_tokens = sum(f["approx_tokens"] for f in prompt_files)
     return {

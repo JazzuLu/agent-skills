@@ -54,6 +54,18 @@ python3 -I "<skill-dir>/scripts/prescan.py" "<target-dir>" --mode full --format 
 
 ---
 
+## Step 1.5 (Optional): Trace & Usage Log Cross-Check
+
+Run this step **only** when the repository already contains sanitized run logs/traces or the user explicitly points to a trace/usage log. Still strictly read-only: **never execute repository code, never open sensitive config/credential files, and never quote raw user prompts or secret text.**
+
+- **Extract aggregate metrics only**:
+  - `stop_reason` distribution (`refusal`, `max_tokens`, `length`, empty responses).
+  - Per-turn prompt cache hit rate (`cache_read` vs `cache_creation` and uncached `input` tokens).
+  - Truncation / turn-cap / timeout rate and repeated failing tool calls.
+- **Cross-check against static findings**: confirm whether static candidates (e.g., missing `stop_reason` handling, `dynamic_system_mutation` / `partial_prefix_hook_coverage` KV-cache invalidators, or tight `max_turns` / `max_tokens` caps) are actively firing in real runs, and adjust finding confidence accordingly.
+
+---
+
 ## Step 2: Best-Effort Provenance (Git Version Safe)
 
 Where a Git repository is present (note that in **git worktrees and submodules**, `.git` is a **file**, not a directory — test with `rev-parse` rather than checking `-d .git`), inspect why emphatic constraints or hard-coded caps were added using read-only, hook-disabled commands:
@@ -106,4 +118,5 @@ Always output these 4 sections in order, then **stop without modifying files**:
    - Fields: `Location` (`file:line`), `Evidence`, `Pattern`, `Target Tier Impact`, `Confidence`, `Action`.
 4. **Proposed Diff (High & Medium non-flag/non-measure items only) + Verification Plan**
    - Label each hunk **Mechanical** (bug fix / logging / stable order) vs **Behavioral** (prompt/guardrail change).
-   - Always end with: *"This audit did not execute your code or prompts. Test one behavioral change at a time against real tasks (including regression cases for any removed guardrail), tracking both pass rate and cost per completed task."*
+   - **Required Prompt Cache Hit Rate Regression Check**: alongside pass rate and cost per completed task, require running **at least 2–3 consecutive turns in the same session** before and after changes, checking `cache_read` ratio (`cache_read / (input + cache_creation + cache_read)`) plus TTFT — if turn 2+ cache hit rate drops or triggers a cold re-prefill, revert immediately.
+   - Always end with: *"This audit did not execute your code or prompts. Test one behavioral change at a time against real tasks (including regression cases for any removed guardrail), tracking pass rate, cost per completed task, and multi-turn prompt cache hit rate (`cache_read` ratio + TTFT)."*
