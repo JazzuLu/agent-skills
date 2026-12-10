@@ -1,0 +1,21 @@
+{
+  "name": "jazzulu-agent-skills",
+  "owner": {
+    "name": "Pancras Lu"
+  },
+  "metadata": {
+    "description": "Public, provider-agnostic agent skills with deterministic scripts and strict safety guardrails.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "unhobble-audit",
+      "description": "Provider-agnostic prompt & agent harness audit with zero-token deterministic pre-scan and a hard keep-list for security/completion boundaries.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/unhobble-audit"
+      ]
+    }
+  ]
+}
