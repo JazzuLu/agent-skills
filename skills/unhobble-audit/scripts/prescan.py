@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Zero-dependency deterministic pre-scanner for prompt & agent harness audits.
+"""Zero-dependency deterministic pre-scanner for cross-harness prompt & agent audits.
 
-Scans a repository for prompt surfaces (CLAUDE.md, AGENTS.md, SKILL.md, rules,
-prompt templates) and agent harness code, emitting structured signal counts and
-exact file:line anchors without calling any LLM or executing repository code.
+Supports instruction surfaces across all major agent harnesses:
+- Claude Code (CLAUDE.md, CLAUDE.local.md, .claude/{rules,skills,agents,commands})
+- Codex / OpenAI (AGENTS.md, AGENTS.override.md, .agents/skills, .codex/skills)
+- Antigravity / Gemini CLI (GEMINI.md, .gemini/{rules,skills})
+- Cursor (.cursorrules, .cursor/rules/*.mdc)
+- Windsurf (.windsurfrules, .windsurf/rules/*.md)
+- Cline / Roo (.clinerules, .roorules, .clinerules/*.md)
+- GitHub Copilot (.github/copilot-instructions.md, .github/instructions/*.instructions.md)
+- OpenCode / Pi / Custom harnesses (scenes/*.md, prompts/*, rules/*, skills/*/SKILL.md)
 
 Security guarantees:
-- Read-only; never executes repo files or git hooks.
+- Read-only; never executes repository code or git hooks.
 - Never follows symbolic links.
-- Automatically skips secrets, credentials, .env files, agent settings, and MCP
-  configs (reporting only that they were excluded).
+- Automatically skips secrets, credentials, .env files, agent settings, and MCP configs.
 """
 
 from __future__ import annotations
@@ -45,12 +50,55 @@ SENSITIVE_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
-PROMPT_FILE_RE = re.compile(
-    r"(^|/)(CLAUDE(\.local)?\.md|AGENTS(\.local)?\.md|SKILL\.md|"
-    r"\.cursorrules|\.windsurfrules|copilot-instructions\.md)$|"
-    r"(^|/)(rules|prompts|scenes|skills|agents|commands)/.*\.(md|txt)$",
-    re.IGNORECASE,
-)
+HARNESS_SURFACE_MATCHERS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "claude-code",
+        re.compile(
+            r"(^|/)(CLAUDE(\.local)?\.md)$|(^|/)\.claude/(rules|skills|agents|commands|output-styles)/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "codex-agents",
+        re.compile(
+            r"(^|/)(AGENTS(\.local|\.override)?\.md)$|(^|/)(\.agents|\.codex)/skills/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "antigravity-gemini",
+        re.compile(
+            r"(^|/)GEMINI(\.local)?\.md$|(^|/)\.gemini/(rules|skills)/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "cursor",
+        re.compile(r"(^|/)\.cursorrules$|(^|/)\.cursor/rules/.*\.(mdc|md|txt)$", re.IGNORECASE),
+    ),
+    (
+        "windsurf",
+        re.compile(r"(^|/)\.windsurfrules$|(^|/)\.windsurf/rules/.*\.(md|txt)$", re.IGNORECASE),
+    ),
+    (
+        "cline-roo",
+        re.compile(r"(^|/)(\.clinerules|\.roorules)$|(^|/)(\.clinerules|\.roorules)/.*\.(md|txt)$", re.IGNORECASE),
+    ),
+    (
+        "copilot",
+        re.compile(
+            r"(^|/)\.github/(copilot-instructions\.md|instructions/.*\.instructions\.md)$",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "generic-skills-prompts",
+        re.compile(
+            r"(^|/)SKILL\.md$|(^|/)(rules|prompts|scenes|skills|agents|commands)/.*\.(md|txt)$",
+            re.IGNORECASE,
+        ),
+    ),
+]
 
 CODE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".rb"}
 
@@ -59,20 +107,30 @@ TEST_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Relative markdown link or backtick-quoted local file path with an extension
+LOCAL_PATH_REF_RE = re.compile(
+    r"`([A-Za-z0-9._-]+/[A-Za-z0-9._/-]+\.(?:md|py|ts|tsx|js|mjs|cjs|sh|json|ya?ml|toml))`"
+)
+
 PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     (
         "pressure_caps",
-        "High-pressure ALL-CAPS emphasis (potential over-triggering on frontier models)",
+        "P1 · High-pressure ALL-CAPS emphasis (risks over-triggering on frontier models)",
         re.compile(r"\b(MUST|NEVER|ALWAYS|CRITICAL|IMPORTANT)\b"),
     ),
     (
         "pressure_zh",
-        "High-pressure Chinese emphasis (check whether a concrete reason/boundary is attached)",
+        "P1 · High-pressure Chinese emphasis (check whether a concrete reason/boundary is attached)",
         re.compile(r"(严禁|绝不|必须严格|绝对不能|务必反复|极其重要)"),
     ),
     (
+        "hedge_on_requirement",
+        "P1 · Soft hedge ('try to' / 'if possible') that frontier models read literally as optional",
+        re.compile(r"\b(try to|if possible|ideally|when possible)\b", re.IGNORECASE),
+    ),
+    (
         "verification_ritual",
-        "Generic verification ritual (may duplicate native self-checking on frontier models)",
+        "P2 · Generic verification ritual (may duplicate native self-checking on frontier models)",
         re.compile(
             r"\b(double[- ]check your work|re-?verify before|verify (twice|again)|"
             r"be extra (careful|cautious)|do not be lazy|be thorough)\b|"
@@ -82,7 +140,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "reasoning_scaffold",
-        "Dated reasoning scaffold (redundant or risky on native-thinking models)",
+        "P3 · Dated reasoning scaffold (redundant or risky on native-thinking models)",
         re.compile(
             r"(<(scratchpad|thinking|brainstorm)>|"
             r"\bthink step[- ]by[- ]step\b|"
@@ -94,12 +152,12 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "numbered_choreography",
-        "Rigid step choreography header (check if order is truly fragile)",
+        "P4 · Rigid step choreography header (keep only when order is genuinely fragile)",
         re.compile(r"(^|\s)(STEP\s+[0-9]+|第[一二三四五六七八九十0-9]+步)[:：.\s]"),
     ),
     (
         "delegation_mandate",
-        "Standing delegation mandate (may force expensive sub-agent hops on small tasks)",
+        "P4/H2 · Standing delegation mandate (may force expensive sub-agent hops on small tasks)",
         re.compile(
             r"\b(always (delegate|use a sub-?agent|spawn)|fan out by default|"
             r"(orchestrator|lead|coordinator) (never|must not|does not) (write|edit|code))\b|"
@@ -109,26 +167,31 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "cadence_or_cap",
-        "Fixed narration cadence or arbitrary word cap",
+        "P4 · Output-shaping choreography (fixed update cadence, suppressors, or numeric word caps)",
         re.compile(
             r"\b(every [0-9]+ (tool calls|turns|messages)|"
             r"hold all findings|don'?t narrate|no interim updates|"
-            r"at most [0-9]+ (words|sentences))\b",
+            r"never use (bullets|headers|bold)|at most [0-9]+ (words|sentences))\b",
             re.IGNORECASE,
         ),
     ),
     (
         "dated_model_fossil",
-        "Retired or pinned model reference in instruction text",
+        "P5 · Retired or pinned model reference in instruction text",
         re.compile(
             r"\b(claude-(2|3|instant)|claude-(opus|sonnet)-4(-(0|1|2025))?|"
-            r"claude-sonnet-4-5|gpt-3\.5|gpt-4-turbo|o1-preview)\b",
+            r"claude-sonnet-4-5|gpt-3\.5|gpt-4-turbo|o1-preview|gemini-1\.5)\b",
             re.IGNORECASE,
         ),
     ),
     (
+        "migration_relative_phrasing",
+        "P5 · Diff-like phrasing ('no longer', 'now works differently') referencing a prompt the model never saw",
+        re.compile(r"\b(now works differently|no longer (needed|required|supported)|instead of the old)\b", re.IGNORECASE),
+    ),
+    (
         "blanket_approval",
-        "Broad ask-first / approval phrase (verify it targets specific risky actions)",
+        "P2/P5 · Broad ask-first / approval phrase (narrow to specific irreversible/external actions)",
         re.compile(
             r"\b(ask (me |the user )?(first|before) any|"
             r"wait for (my |explicit )?(approval|confirmation) before (any|all))\b|"
@@ -138,7 +201,7 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     (
         "fake_limit_hint",
-        "Stated time/token/budget scarcity in prose (verify it reflects a real enforced limit)",
+        "P5/H3 · Stated time/token scarcity in prose (verify it reflects an actual enforced limit)",
         re.compile(
             r"\b(you (only )?have [0-9]+ (seconds?|minutes?|tokens?)|"
             r"running (out of|low on) (time|context|tokens)|"
@@ -151,43 +214,48 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
 HARNESS_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
     (
         "step_or_turn_cap",
-        "Hard-coded turn/step/iteration cap (verify measurement on current target model)",
+        "H6 · Hard-coded turn/step/iteration cap (measure on current target model; never delete blind)",
         re.compile(r"\b(max_turns|max_steps|max_iterations|MAX_TURNS|MAX_STEPS|MAX_ROUNDS)\b"),
     ),
     (
         "forced_tool_choice",
-        "Forced tool_choice or JSON-via-tool extraction (check target API support / retry cost)",
+        "H3 · Forced tool_choice or JSON-via-tool extraction (check target API support / retry cost)",
         re.compile(r"tool_choice\s*[:=]\s*[\{\"']?(any|required|tool)", re.IGNORECASE),
     ),
     (
         "thinking_fossil",
-        "Legacy thinking config (budget_tokens or disabled thinking may error on newer models)",
+        "H3 · Legacy thinking config (budget_tokens or disabled thinking may error on newer models)",
         re.compile(r"\b(budget_tokens|\"disabled\"|'disabled')\b"),
     ),
     (
         "history_mutation",
-        "In-place history slicing or mutation (can invalidate prompt cache / preserved thinking)",
+        "H4 · In-place history slicing or mutation (breaks prompt cache & preserved thinking blocks)",
         re.compile(r"(messages\.splice\(|messages\[-[0-9]+:\]|keep_last|history\.pop\()"),
     ),
     (
         "countdown_injection",
-        "Remaining token/context countdown rendered into messages (can trigger premature wrap-up)",
+        "H3 · Remaining token/context countdown rendered into messages (triggers premature wrap-up)",
         re.compile(r"(tokens?[_ ]?(left|remaining)|context[_ ]?(left|remaining)|budget[_ ]?remaining)", re.IGNORECASE),
     ),
     (
         "read_before_edit_gate",
-        "Read-before-edit precondition gate (check if staleness check vs redundant read guard)",
+        "H1 · Read-before-edit precondition gate (distinguish from staleness check before removing)",
         re.compile(r"\b(readBefore|hasBeenRead|read_before_edit|must_read_first)\b", re.IGNORECASE),
     ),
     (
         "cache_hostile_dynamic",
-        "Dynamic timestamp/UUID potentially interpolated into system prompt",
+        "H4 · Dynamic timestamp/UUID potentially interpolated into system prompt prefix",
         re.compile(r"(system_prompt|SYSTEM_PROMPT).*(datetime\.now|Date\.now|uuid4|randomUUID|strftime)"),
     ),
     (
         "fire_then_poll",
-        "Sleep/poll loop inside tool code (consider wait/completion callback instead)",
+        "H3 · Sleep/poll loop inside harness code (consider wait/completion path instead)",
         re.compile(r"\b(time\.sleep|asyncio\.sleep|setInterval)\b"),
+    ),
+    (
+        "non_idempotent_append",
+        "H4 · Append-mode file write in harness/hook code (verify safe on session resume/compaction)",
+        re.compile(r"(open\([^)]*[\"']a[\"']|appendFile|>>\s)"),
     ),
 ]
 
@@ -196,8 +264,34 @@ def is_sensitive(rel_posix: str) -> bool:
     return bool(SENSITIVE_FILE_RE.search(rel_posix))
 
 
+def detect_harness(rel_posix: str) -> str | None:
+    for harness, pattern in HARNESS_SURFACE_MATCHERS:
+        if pattern.search(rel_posix):
+            return harness
+    return None
+
+
 def is_binary_bytes(sample: bytes) -> bool:
     return b"\x00" in sample
+
+
+def check_stale_local_paths(root: Path, rel_file: str, lines: list[str], max_hits: int = 20) -> list[dict[str, str]]:
+    """Static check for backtick-referenced relative paths that no longer exist in repo."""
+    stale: list[dict[str, str]] = []
+    file_dir = (root / rel_file).parent
+    for lineno, line in enumerate(lines, start=1):
+        for m in LOCAL_PATH_REF_RE.finditer(line):
+            ref = m.group(1)
+            if ref.startswith(("http", "/")) or "*" in ref or "<" in ref or ".." in ref or ref.startswith("path/to/"):
+                continue
+            # Check relative to repo root or relative to the file's directory
+            cand_root = root / ref
+            cand_local = file_dir / ref
+            if not cand_root.exists() and not cand_local.exists():
+                stale.append({"location": f"{rel_file}:{lineno}", "ref": ref})
+                if len(stale) >= max_hits:
+                    return stale
+    return stale
 
 
 def scan_repo(
@@ -209,10 +303,12 @@ def scan_repo(
 ) -> dict[str, Any]:
     root = root.resolve()
     prompt_files: list[dict[str, Any]] = []
+    harnesses_detected: set[str] = set()
     code_files: list[str] = []
     excluded_sensitive: list[str] = []
     skipped_symlinks: list[str] = []
     skipped_large_or_bin: list[str] = []
+    stale_path_candidates: list[dict[str, str]] = []
 
     prompt_findings: dict[str, dict[str, Any]] = {
         key: {"description": desc, "count": 0, "hits": []}
@@ -247,7 +343,8 @@ def scan_repo(
                 excluded_sensitive.append(rel)
                 continue
 
-            is_prompt = bool(PROMPT_FILE_RE.search(rel))
+            harness_kind = detect_harness(rel)
+            is_prompt = harness_kind is not None
             is_code = fpath.suffix.lower() in CODE_EXTS and (include_tests or not TEST_FILE_RE.search(rel))
 
             if mode == "prompt" and not is_prompt:
@@ -271,10 +368,12 @@ def scan_repo(
                 continue
 
             lines = text.splitlines()
-            if is_prompt:
+            if is_prompt and harness_kind is not None:
+                harnesses_detected.add(harness_kind)
                 prompt_files.append(
                     {
                         "path": rel,
+                        "harness": harness_kind,
                         "lines": len(lines),
                         "chars": len(text),
                         "approx_tokens": max(1, len(text) // 4),
@@ -284,6 +383,10 @@ def scan_repo(
                 code_files.append(rel)
 
             if is_prompt and mode in ("prompt", "full"):
+                if len(stale_path_candidates) < 25:
+                    stale_path_candidates.extend(
+                        check_stale_local_paths(root, rel, lines, max_hits=25 - len(stale_path_candidates))
+                    )
                 for lineno, line in enumerate(lines, start=1):
                     for key, _, regex in PROMPT_SIGNALS:
                         matches = list(regex.finditer(line))
@@ -318,6 +421,7 @@ def scan_repo(
         "root": str(root),
         "mode": mode,
         "inventory": {
+            "harnesses_detected": sorted(harnesses_detected),
             "prompt_files_count": len(prompt_files),
             "prompt_approx_tokens_total": total_prompt_tokens,
             "prompt_files": sorted(prompt_files, key=lambda x: x["chars"], reverse=True),
@@ -332,6 +436,7 @@ def scan_repo(
                 "and symbolic links were never opened or audited."
             ),
         },
+        "stale_path_candidates": stale_path_candidates,
         "prompt_signals": {k: v for k, v in prompt_findings.items() if v["count"] > 0},
         "harness_signals": {k: v for k, v in harness_findings.items() if v["count"] > 0},
     }
@@ -339,10 +444,12 @@ def scan_repo(
 
 def render_markdown(report: dict[str, Any]) -> str:
     inv = report["inventory"]
+    harnesses = ", ".join(inv["harnesses_detected"]) if inv["harnesses_detected"] else "none detected"
     out: list[str] = [
         f"# Unhobble Pre-Scan Summary (`{report['mode']}`)",
         "",
         f"- **Root**: `{report['root']}`",
+        f"- **Detected harness surfaces**: {harnesses}",
         f"- **Prompt surface**: {inv['prompt_files_count']} files (~{inv['prompt_approx_tokens_total']:,} approx tokens)",
         f"- **Code surface**: {inv['code_files_count']} files",
         f"- **Security exclusion**: {report['exclusions']['notice']}",
@@ -351,10 +458,16 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     if inv["prompt_files"]:
         out.append("## Largest Prompt / Instruction Files")
-        out.append("| File | Lines | Approx Tokens |")
-        out.append("| --- | ---: | ---: |")
+        out.append("| File | Harness | Lines | Approx Tokens |")
+        out.append("| --- | --- | ---: | ---: |")
         for item in inv["prompt_files"][:15]:
-            out.append(f"| `{item['path']}` | {item['lines']} | {item['approx_tokens']:,} |")
+            out.append(f"| `{item['path']}` | `{item['harness']}` | {item['lines']} | {item['approx_tokens']:,} |")
+        out.append("")
+
+    if report["stale_path_candidates"]:
+        out.append("## Potentially Stale Local Path References (Verify Before Flagging)")
+        for item in report["stale_path_candidates"][:15]:
+            out.append(f"- `{item['location']}` -> `{item['ref']}` (not found on disk; ignore if generated/ignored)")
         out.append("")
 
     for section_title, key in [
@@ -382,7 +495,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Deterministic zero-token pre-scanner for prompt & agent harness audits."
+        description="Deterministic zero-token pre-scanner for cross-harness prompt & agent audits."
     )
     parser.add_argument("path", nargs="?", default=".", help="Directory to scan (default: current directory)")
     parser.add_argument(
