@@ -373,6 +373,24 @@ PROMPT_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "blanket_writing_style",
+        "P1 · Blanket writing-style mandate that sacrifices grammar/verbosity norms (caveman / drop articles / STE-100 / controlled English / bare 'be concise')",
+        re.compile(
+            r"\b(caveman|drop (all )?(the )?articles|omit( the)? articles|"
+            r"STE[- ]?100|controlled (technical )?english|be concise)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bare_number_only",
+        "P1 · Bare number-only / answer-directly short-circuit line (drops all context from the reply)",
+        re.compile(
+            r"\b(only the number|the number only|number only|just the number|"
+            r"answer directly|respond directly)\b",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 HARNESS_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -425,6 +443,31 @@ HARNESS_SIGNALS: list[tuple[str, str, re.Pattern[str]]] = [
         "dynamic_system_mutation",
         "H4 · Dynamic or mid-session system prompt mutation (e.g. event.system.push / system_prompt +=) can invalidate prompt KV cache",
         re.compile(r"(?:\bevent\.system\.push\(|\bsystem\.push\(|\bsystem_prompt\s*\+=|\bSYSTEM_PROMPT\s*\+=)"),
+    ),
+    (
+        "non_json_schema_keywords",
+        "H3 · Non-JSON-Schema extension keywords in tool/schema builders (nullable / x-* keys / json_schema_extra / .meta()) may not validate across providers",
+        re.compile(r"[\"']nullable[\"']\s*:|[\"']x-[A-Za-z0-9_-]+[\"']\s*:|json_schema_extra|\.meta\("),
+    ),
+    (
+        "thinking_delta_timer",
+        "H3 · thinking_delta consumed in stream/progress handling (thinking-text deltas may not survive provider/model changes)",
+        re.compile(r"\bthinking[_-]?delta\b", re.IGNORECASE),
+    ),
+    (
+        "server_client_tool_mix",
+        "H3 · Mixed server-side/client-side tool declarations (server_tool_use / mcp_tool_use) — verify target model/API support",
+        re.compile(r"\b(server[_-]?tool[_-]?use|mcp[_-]?tool[_-]?use)\b", re.IGNORECASE),
+    ),
+    (
+        "aggressive_context_edit",
+        "H3 · Aggressive context editing (e.g. clear_tool_uses) can break tool-use correlation, replay, and prompt cache",
+        re.compile(r"\bclear[_-]?tool[_-]?uses\b", re.IGNORECASE),
+    ),
+    (
+        "schema_enforcement_stop",
+        "H3 · Schema-enforcement stop path (schema_enforcement_failed / output_config) — verify graceful fallback instead of hard stop",
+        re.compile(r"\b(schema[_-]?enforcement[_-]?failed|output[_-]?config)\b", re.IGNORECASE),
     ),
 ]
 

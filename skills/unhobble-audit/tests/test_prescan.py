@@ -535,6 +535,57 @@ class PrescanTest(unittest.TestCase):
         self.assertIn("generate", half_checks[0]["detail"])
         self.assertNotIn("`compaction`", half_checks[0]["detail"])
 
+    def test_new_signals_and_false_positive_guards(self) -> None:
+        (self.root / "AGENTS.md").write_text(
+            "Respond like a caveman and drop all articles.\n"
+            "Only the number.\n",
+            encoding="utf-8",
+        )
+        (self.root / "harness.py").write_text(
+            'schema = {"nullable": True, "x-custom-key": 1}\n'
+            "extra = json_schema_extra\n"
+            "schema = schema.meta()\n"
+            "delta = thinking_delta\n"
+            "tool = server_tool_use\n"
+            "clear_tool_uses = True\n"
+            "stop = schema_enforcement_failed\n"
+            "output_config = {}\n",
+            encoding="utf-8",
+        )
+        # Non-matching fixtures: unquoted HTTP header, TS Nullable<T>, plain prose
+        (self.root / "clean.py").write_text(
+            "headers = {x-api-key: 'secret'}\n"
+            "# x-api-key header and Nullable<string> are not schema keywords\n"
+            "label = 'Nullable<string>'\n",
+            encoding="utf-8",
+        )
+        (self.root / "prompts").mkdir()
+        (self.root / "prompts" / "clean.md").write_text(
+            "Use normal sentences and explain your answer clearly.\n",
+            encoding="utf-8",
+        )
+
+        res = self._run("--mode", "full", "--format", "json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+
+        for key in ("blanket_writing_style", "bare_number_only"):
+            self.assertIn(key, data["prompt_signals"])
+            self.assertTrue(data["prompt_signals"][key]["description"].startswith("P1 ·"))
+        for key in (
+            "non_json_schema_keywords",
+            "thinking_delta_timer",
+            "server_client_tool_mix",
+            "aggressive_context_edit",
+            "schema_enforcement_stop",
+        ):
+            self.assertIn(key, data["harness_signals"])
+        self.assertTrue(data["harness_signals"]["aggressive_context_edit"]["description"].startswith("H3 ·"))
+
+        # The clean fixtures must not trigger the tightened schema keyword signal.
+        schema_hits = data["harness_signals"]["non_json_schema_keywords"]["hits"]
+        self.assertTrue(all(hit["location"].startswith("harness.py:") for hit in schema_hits))
+
     def test_nested_instruction_layers_check(self) -> None:
         # Single-level CLAUDE.md (+ CLAUDE.local.md) + single-level GEMINI.md must NOT trigger
         (self.root / "CLAUDE.md").write_text("# Root Claude\n", encoding="utf-8")

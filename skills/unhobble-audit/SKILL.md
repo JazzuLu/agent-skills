@@ -24,7 +24,7 @@ Infer defaults from the user's request and repository without pausing to ask; st
   - `harness`: agent loop, tool execution, sub-agent spawning, review stages, context/compaction, timeouts/caps, request settings, and session-start/resume hooks.
   - `full` (default): both surfaces.
 - **Target model tier** (cruft is relative to the model that actually reads each file):
-  - `frontier` (default for main coding-agent configs): flagship models (Claude Opus 5.5 / Fable 5.2, GPT-6, Gemini 4 Pro/Neon, Grok 4.7) with native planning, self-checking, and adaptive thinking.
+  - `frontier` (default for main coding-agent configs): flagship models (Claude Opus 5.6 / Sonnet 5.6 / Opus 5.5 / Fable 5.2, GPT-6, Gemini 4 Pro/Neon, Grok 4.7) with native planning, self-checking, and adaptive thinking.
   - `small-worker`: cheap/fast/small models that still need explicit checklists, tight schemas, and step reminders.
   - `mixed`: Brain-Hands / orchestrator-worker repos — audit Brain configs against `frontier` and worker prompts against `small-worker`.
 
@@ -100,7 +100,7 @@ Read `references/antipatterns.md` **and load the matching sections of `reference
    - **High**: API breakage/silent-failure bug (e.g., unhandled `refusal` or `max_tokens`), path/command contradicted by repo, direct contradiction between two instruction files, or retired-model error.
    - **Medium**: well-established over-steering, redundant per-step review, unpassed config setting, or clear tool-description steering.
    - **Low**: heuristic/idiom match with unknown provenance → **`flag` only; never include in diff**.
-   - **Actions**: `remove` | `rewrite` | `move` | `add` (e.g., missing refusal check or fuller tool contract) | `measure` (unmeasured `max_turns`/`max_tokens`/`effort`/`timeout` — never invent a new magic number without data) | `flag` (mandatory for conflicts touching safety/deletion/approval rules or low-confidence items).
+   - **Actions**: `remove` | `rewrite` | `move` | `add` (e.g., missing refusal/`stop_reason` check, bounded resend on `schema_enforcement_failed`, or fuller tool contract) | `re-set` (only when a setting is rejected by the target or falls below a documented API minimum/floor, such as compaction summary `max_tokens` floor, naming the floor in a comment) | `measure` (unmeasured `max_turns`/`max_tokens`/`effort`/`timeout` — never invent a new magic number without data) | `flag` (mandatory for conflicts touching safety/deletion/approval rules or low-confidence items).
 
 ---
 
@@ -117,6 +117,6 @@ Always output these 4 sections in order, then **stop without modifying files**:
 3. **Confidence-Ranked Findings** (High → Medium → Low)
    - Fields: `Location` (`file:line`), `Evidence`, `Pattern`, `Target Tier Impact`, `Confidence`, `Action`.
 4. **Proposed Diff (High & Medium non-flag/non-measure items only) + Verification Plan**
-   - Label each hunk **Mechanical** (bug fix / logging / stable order) vs **Behavioral** (prompt/guardrail change).
+   - Label each hunk **Mechanical** (bug fix / logging / stable order) vs **Behavioral** (prompt/guardrail change). Any diff that edits `system` instructions or `tools` definitions must include a brief rollout note warning that prefix edits cause a one-time prompt-cache cold prefill on live sessions.
    - **Required Prompt Cache Hit Rate Regression Check**: alongside pass rate and cost per completed task, require running **at least 2–3 consecutive turns in the same session** before and after changes, checking `cache_read` ratio (`cache_read / (input + cache_creation + cache_read)`) plus TTFT — if turn 2+ cache hit rate drops or triggers a cold re-prefill, revert immediately.
    - Always end with: *"This audit did not execute your code or prompts. Test one behavioral change at a time against real tasks (including regression cases for any removed guardrail), tracking pass rate, cost per completed task, and multi-turn prompt cache hit rate (`cache_read` ratio + TTFT)."*
